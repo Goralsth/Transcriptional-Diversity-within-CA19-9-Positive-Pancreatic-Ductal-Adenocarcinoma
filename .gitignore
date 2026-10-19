@@ -1,0 +1,10 @@
+*.RData
+*.rds
+*.RDS
+*.h5
+*.h5ad
+*.fastq.gz
+*.dcc
+.Rhistory
+.Rproj.user/
+.DS_Store

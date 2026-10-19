@@ -1,0 +1,2675 @@
+---
+title: "Helper_Functions_Pipeline"
+author: "Thomas Goralski"
+date: '2022-07-26'
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+
+
+You must ensure that DCC files are the correct version, the following function will make that conversion. Only run if you need to. Must be run in seperate r instance
+```{r}
+#set file path to DCC files
+files <- list.files(path="~/DCC-20221025_unzip", pattern=NULL, all.files=FALSE,full.names=FALSE)
+#change working direcotry to folder with DCC files
+setwd("~/DCC-20221025")
+#loop to change version
+for (file in files) {
+tx <- readLines(file)
+tx2 <- gsub(pattern = "Pipeline_dev", replace = "Pipeline_2.0.0", x = tx)
+writeLines(tx2, con=file)
+}
+```
+
+
+
+
+
+
+The below are helper functions for the GeoMX data analysis pipline. The get_qc function is highly verbose. I suggest running Qc manually until you have a feeling for what QC is doing, then use get_qc as a efficient method of getting QC reports
+```{r}
+############################################################################################################################################################################
+ 
+ 
+ #' get_libraries
+ #'
+ #' @param library_list vector containing names (string) of packages needed 
+ #'
+ #' @return 
+ #' @export
+ #'
+ #' @examples
+ #' 
+ #'@summary Given a list of packages, loads packages.  
+ #'  
+ #'  
+ 
+ get_libraries<-function(library_list){
+  for(i in library_list){
+    package<- i
+    library(package, character.only = TRUE)
+  } 
+ }
+ 
+ 
+ ############################################################################################################################################################################
+ 
+#' Run_Qc
+#'
+#' @param Dataset geoMX data to perform qc on
+#' @param Parameters Qc parameters 
+#' @param segment_id IN QUOTES : colname from annotation file that designates segment strategy
+#' @param neg_norm determine if negative normalization should be performed
+#' @param modality "RNA" or "Protein"  # >>> MOD: new argument
+#' 
+#' @summary  return QC'd and normalized data. 
+#' 
+
+run_qc <- function(Dataset, Parameters, segment_id, neg_norm = FALSE, modality = NULL) {
+  # --- modality handling + helpers
+  infer_modality <- function(x) {
+    ft <- tryCatch(featureType(x), error = function(e) NA_character_)
+    assay_type <- tryCatch(as.character(experimentData(x)@other$AssayType), error = function(e) NA_character_)
+    if (!is.na(ft) && grepl("protein|antibody", ft, ignore.case = TRUE)) return("Protein")
+    if (!is.na(assay_type) && grepl("protein", assay_type, ignore.case = TRUE)) return("Protein")
+    "RNA"
+  }
+  if (is.null(modality)) {
+    modality <- infer_modality(Dataset)                # auto-infer when not provided
+  } else {
+    modality <- match.arg(modality, c("RNA","Protein"))
+  }
+  mod_tag   <- tolower(modality)   # "rna" | "protein"
+  mod_label <- toupper(modality)   # "RNA" | "PROTEIN"
+
+  `%||%` <- function(a,b) if (is.null(a) || identical(a, "")) b else a
+  suffix_file <- function(path, tag) {
+    d <- dirname(path); b <- basename(path)
+    b2 <- if (grepl("\\.", b)) sub("(.*)\\.(.+)$", paste0("\\1_", tag, ".\\2"), b) else paste0(b, "_", tag)
+    file.path(d, b2)
+  }
+  add_mod_prefix_title <- function(p, label = mod_label) {
+    if (inherits(p, "ggmatrix")) return(p + ggplot2::ggtitle(paste0("[", label, "]")))
+    if (inherits(p, "ggplot")) {
+      current <- tryCatch(p$labels$title, error = function(e) NULL)
+      if (is.null(current) || identical(current, "")) return(p + ggplot2::labs(title = paste0("[", label, "]")))
+      return(p + ggplot2::labs(title = paste0("[", label, "] ", current)))
+    }
+    p
+  }
+  ggsaver <- function(plot, filename, ...) ggplot2::ggsave(filename = filename, plot = plot, ...)
+
+  #shift all number then 1 to one so when log normalized they will be 0.
+
+if (identical(modality, "RNA")) {
+  probe_data_qc <- shiftCountsOne(Dataset, useDALogic = TRUE)
+} else {
+  # Protein modality: do not apply RNA-only shift
+  probe_data_qc <- Dataset
+}
+ 
+  
+    # Ensure matrix is features x samples *and* force exact dimnames to match exprs(obj)
+  .ensure_feat_samp <- function(obj, m, name = "matrix") {
+    m <- as.matrix(m)
+    ex <- exprs(obj)
+    feat <- nrow(ex); samp <- ncol(ex)
+
+    if (identical(dim(m), c(feat, samp))) {
+      dimnames(m) <- dimnames(ex)  # force exact rn/cn
+      return(m)
+    }
+    if (identical(dim(m), c(samp, feat))) {
+      m <- t(m)
+      dimnames(m) <- dimnames(ex)  # force exact rn/cn after transpose
+      return(m)
+    }
+    stop(sprintf("%s has dims %s but expected %dx%d (features x samples).",
+                 name, paste(dim(m), collapse = "x"), feat, samp))
+  }
+
+  
+  
+  
+  #first make sure phenotype data is categorical
+  
+  # Save this as a data frame
+  qc_param_tab <- data.frame(Parameter=names(GeomxTools:::DEFAULTS), 'Default value'=as.numeric(GeomxTools:::DEFAULTS), 'Actual value'=as.numeric(Parameters))
+
+  # >>> MOD: pass modality into Dataset pheno for traceability
+  pData(Dataset)$Modality <- modality
+
+  #nested function
+  makeQCHistogram <- function(object, annotation_col=NULL, bins=NULL, fill_by=NULL, xintercept=NULL, scale_trans=NULL){
+  plot_df <- sData(object)
+
+  # Guard: skip if x column doesn't exist
+  if (is.null(annotation_col) || !(annotation_col %in% colnames(plot_df))) {
+    warning(sprintf("Column '%s' not found in sData(); skipping histogram.", annotation_col))
+    return(invisible(ggplot() + ggplot2::ggtitle(paste0("[", mod_label, "] missing: ", annotation_col))))
+  }
+
+  # Guard: drop fill if it's missing
+  if (!is.null(fill_by) && !(fill_by %in% colnames(plot_df))) {
+    warning(sprintf("Fill column '%s' not found; proceeding without fill.", fill_by))
+    fill_by <- NULL
+  }
+
+  # Build aesthetics; keep backticks for columns with spaces like "Trimmed (%)"
+  x_expr <- paste0("`", annotation_col, "`")
+
+  plt <- ggplot(plot_df, aes_string(x = x_expr, fill = fill_by)) +
+    geom_histogram(bins = bins) +
+    geom_vline(xintercept = xintercept, lty = "dashed", color = "black") +
+    theme_bw() + guides(fill = "none") +
+    labs(x = annotation_col, y = "Segments, #", title = annotation_col) +
+    scale_fill_manual(values = c("dodgerblue1", "firebrick1","magenta2", "palegreen1"))
+
+  if (!is.null(fill_by)) {
+    plt <- plt + facet_wrap(as.formula(paste("~", fill_by)),
+                            nrow = length(unique(plot_df[, fill_by])))
+  }
+  if (!is.null(scale_trans)) {
+    plt <- plt + scale_x_continuous(trans = scale_trans)
+  }
+
+  plt <- add_mod_prefix_title(plt)
+  print(plt)
+  return(plt)
+}
+
+
+# Assess QC flags using setSegmentQCFlags
+probe_data_qc <- setSegmentQCFlags(probe_data_qc, qcCutoffs = Parameters)
+
+# Get QC flags and ensure it's a data.frame (matrix coercion-safe)
+QCResults <- protocolData(probe_data_qc)[["QCFlags"]]
+QCResults <- as.data.frame(QCResults, stringsAsFactors = FALSE)
+
+# Identify flag columns
+flag_columns <- colnames(QCResults)
+
+# Rowwise PASS/WARNING status
+QCStatus <- if (nrow(QCResults) > 0) {
+  apply(QCResults[, flag_columns, drop = FALSE], 1L,
+        function(x) ifelse(sum(x) == 0L, "PASS", "WARNING"))
+} else character(0)
+names(QCStatus) <- rownames(QCResults)
+
+# Column summaries
+QC_Summary <- data.frame(
+  Pass = colSums(!QCResults[, flag_columns, drop = FALSE]),
+  Flag = colSums( QCResults[, flag_columns, drop = FALSE])
+)
+
+# Totals
+QC_Summary["TOTAL FLAGS", ] <- c(sum(QCStatus == "PASS"), sum(QCStatus == "WARNING"))
+
+# Attach QC status to phenotype data
+pData(Dataset)$QC       <- QCStatus
+pData(probe_data_qc)$QC <- QCStatus
+
+
+  
+  
+  
+  dt_params$autoWidth <- FALSE
+  dt_params$buttons <-   list(
+    list(extend = "copy"),
+    list(extend = "csv", filename = paste0("SegmentQCSummary_", mod_tag, ".csv")),   # >>> MOD
+    list(extend = "excel", filename = paste0("SegmentQCSummary_", mod_tag, ".xlsx")) # >>> MOD
+  )
+
+  qc_sums<-DT::datatable(
+    QC_Summary[, ],
+    extensions = c("Buttons", "Scroller", "FixedColumns"),
+    options = dt_params)
+
+  print(qc_sums)
+
+  # Un-embed data frames from the QC data
+  for (column in colnames(sData(probe_data_qc))) {
+      if (inherits(sData(probe_data_qc)[,column], "data.frame") && ncol(sData(probe_data_qc)[,column])==1){
+          probe_data_qc@protocolData@data[,column] <- sData(probe_data_qc)[, column][,1]
+      }
+  }
+  # calculate the negative geometric means for each module (only if negatives exist)
+neg_subset_outer <- tryCatch(negativeControlSubset(probe_data_qc), error = function(e) NULL)
+has_neg_outer <- !is.null(neg_subset_outer) && tryCatch(nrow(fData(neg_subset_outer)) > 0L, error = function(e) FALSE)
+
+if (has_neg_outer) {
+  negativeGeoMeans <- esBy(
+    neg_subset_outer,
+    GROUP = "Module",
+    FUN = function(x) assayDataApply(x, MARGIN = 2, FUN = ngeoMean, elt = "exprs")
+  )
+
+  # Convert embedded matrix to df then to AnnotatedDataFrame
+  protocolData(probe_data_qc) <- as(
+    cbind(
+      as(protocolData(probe_data_qc), "data.frame"),
+      as.data.frame(negativeGeoMeans)
+    ),
+    "AnnotatedDataFrame"
+  )
+}
+
+# Here are the module names
+pkcs <- annotation(probe_data_qc)
+modules <- gsub(".pkc", "", pkcs)
+
+# Only try to shuttle NegGeoMean_* into/out of pData if we actually created them above
+if (has_neg_outer) {
+  negCols <- paste0("NegGeoMean_", modules)
+  # negCols come from sData if present; guard selection
+  sdat <- sData(probe_data_qc)
+  keep_idx <- which(colnames(sdat) %in% modules)
+  if (length(keep_idx) > 0) {
+    pData(probe_data_qc)[, negCols] <- sdat[, keep_idx, drop = FALSE]
+    # detatch neg_geomean columns ahead of aggregateCounts call
+    pData(probe_data_qc) <- pData(probe_data_qc)[, !colnames(pData(probe_data_qc)) %in% negCols, drop = FALSE]
+  }
+}
+
+
+ seg_qc_samples_to_remove <- names(QCStatus)[QCStatus != "PASS"]
+
+
+  probe_data_qc_for_seg_qc_plots <- probe_data_qc # for plotting (appendix) before filtering
+  pre_filter <- dim(probe_data_qc)
+
+  if(length(seg_qc_samples_to_remove)>0){
+    probe_data_qc <- probe_data_qc[,-which(colnames(probe_data_qc) %in% seg_qc_samples_to_remove)]
+  }
+  passed_seg_qc <- dim(probe_data_qc)
+
+  #start QC plots
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots,  
+                       annotation_col = "Trimmed (%)", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$percentTrimmed)
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "trimmed.svg"), mod_tag), width=3, height=3)  # >>> MOD
+
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                       annotation_col = "Aligned (%)", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$percentAligned)
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "aligned.svg"), mod_tag), width=3, height=3)  # >>> MOD
+
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                       annotation_col = "Saturated (%)", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$percentSaturation) +
+    labs(title = "Sequencing Saturation (%)",
+         x = "Sequencing Saturation (%)")
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "saturated.svg"), mod_tag), width=3, height=3) # >>> MOD
+
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                       annotation_col = "area", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$minArea)
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "area.svg"), mod_tag), width=3, height=3)  # >>> MOD
+
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                       annotation_col = "AOINucleiCount", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$minNuclei)
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "Nuclei.svg"), mod_tag), width=3, height=3)  # >>> MOD
+
+ available_modules <- intersect(modules, colnames(sData(probe_data_qc_for_seg_qc_plots)))
+
+if (length(available_modules) == 0L) {
+  message("No module-level annotation columns present in sData(); skipping module histograms.")
+} else {
+  for (ann in available_modules) {
+    p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                         annotation_col = ann, 
+                         fill_by = segment_id, 
+                         bins = 50,
+                         xintercept = 2,
+                         scale_trans = "log10")
+    ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0(ann, ".svg")), mod_tag), width = 3, height = 3)
+  }
+}
+
+
+  # QC probes across remaining segments
+  # QC probes across remaining segments
+probe_data_qc <- setBioProbeQCFlags(probe_data_qc, qcCutoffs = Parameters, removeLocalOutliers = TRUE)
+
+# Pull flags and coerce safely to data.frame
+ProbeQCResults <- fData(probe_data_qc)[["QCFlags"]]
+ProbeQCResults <- as.data.frame(ProbeQCResults, stringsAsFactors = FALSE)
+n_feat <- if (!is.null(ProbeQCResults)) nrow(ProbeQCResults) else 0L
+
+if (n_feat == 0L) {
+  # No features/flags to summarize
+  ProbeQC_summary <- data.frame(Passed = 0L, Global = 0L, Local = 0L)
+  probe_sums <- DT::datatable(ProbeQC_summary[, ], extensions = c("Buttons","Scroller","FixedColumns"), options = dt_params)
+  print(probe_sums)
+} else {
+  # Identify flag columns by name; avoid [-1] and keep dimensions
+  has_col   <- function(df, nm) nm %in% colnames(df)
+  all_flag_cols <- colnames(ProbeQCResults)
+
+  # Global flag (if present), else all FALSE
+  global_flag <- if (has_col(ProbeQCResults, "GlobalGrubbsOutlier")) {
+    as.logical(ProbeQCResults[,"GlobalGrubbsOutlier", drop = TRUE])
+  } else rep(FALSE, n_feat)
+
+  # Local flags = everything except the global column (if any)
+  local_cols <- setdiff(all_flag_cols, "GlobalGrubbsOutlier")
+  local_mat  <- as.matrix(ProbeQCResults[, local_cols, drop = FALSE])
+  # rowSums on 0-col matrix returns 0 for each row (what we want)
+  local_any  <- rowSums(local_mat != 0) > 0
+
+  # Passed = no global and no local flags
+  passed_vec <- !(global_flag | local_any)
+
+  ProbeQC_summary <- data.frame(
+    Passed = sum(passed_vec, na.rm = TRUE),
+    Global = sum(global_flag, na.rm = TRUE),
+    Local  = sum(local_any & !global_flag, na.rm = TRUE)
+  )
+
+  probe_sums <- DT::datatable(ProbeQC_summary[, ],
+                              extensions = c("Buttons","Scroller","FixedColumns"),
+                              options = dt_params)
+  print(probe_sums)
+
+  # Remove flagged probes (guard columns)
+  keep_global <- if (has_col(ProbeQCResults, "GlobalGrubbsOutlier")) !ProbeQCResults[,"GlobalGrubbsOutlier", drop = TRUE] else rep(TRUE, n_feat)
+  keep_ratio  <- if (has_col(ProbeQCResults, "LowProbeRatio"))       !ProbeQCResults[,"LowProbeRatio",       drop = TRUE] else rep(TRUE, n_feat)
+
+  keep_idx <- which(keep_global & keep_ratio)
+  if (length(keep_idx) < n_feat) {
+    probe_data_qc <- probe_data_qc[keep_idx, ]  # subset features (rows)
+  }
+}
+
+passed_bioprobe_qc <- dim(probe_data_qc)
+
+
+  # remove flagged probes
+  probe_data_qc <- 
+   subset(probe_data_qc, 
+          fData(probe_data_qc)[["QCFlags"]][,c("LowProbeRatio")] == FALSE &
+           fData(probe_data_qc)[["QCFlags"]][,c("GlobalGrubbsOutlier")] == FALSE)
+  passed_bioprobe_qc <- dim(probe_data_qc)
+
+  #Nested Function
+  getGenesAboveLOQ <- function(object,
+                             elt = "loq_mat",
+                             return_matrix = FALSE,
+                             loq_critical = Parameters$loqCutoff,
+                             loq_min = 2,
+                             n = 2,
+                             agg_function = formals(GeomxTools::aggregateCounts)$FUN) {
+
+  if (!inherits(return_matrix, "logical")) stop("return_matrix must be logical.")
+  if (!is.numeric(loq_critical) || length(loq_critical) != 1 || loq_critical < 0) stop("loq_critical must be a single positive numeric.")
+  if (!is.numeric(loq_min)      || length(loq_min)      != 1 || loq_min      < 0) stop("loq_min must be a single positive numeric.")
+  if (!is.numeric(n)            || length(n)            != 1 || n            < 0) stop("n must be a single positive numeric.")
+  if (!return_matrix) {
+    if (!is.character(elt) || nchar(elt) == 0) stop("elt must be a non-empty character.")
+    if (!is.null(assayDataElement(object, elt = elt))) stop(sprintf("Assay data element %s already exists; choose a new elt.", elt))
+  }
+
+  ftype <- tryCatch(featureType(object), error = function(e) NA_character_)
+  do_aggregate <- identical(ftype, "Probe")  # Only probes get aggregated; others stay as-is
+
+  # Ensure a Module column exists; synthesize if missing
+  if (!("Module" %in% colnames(fData(object)))) {
+    fData(object)$Module <- "All"
+  }
+  modules <- unique(as.character(fData(object)$Module))
+  modules <- modules[!is.na(modules)]
+  if (length(modules) == 0L) {
+    modules <- "All"
+    if (nrow(fData(object)) > 0L) fData(object)$Module <- "All"
+  }
+
+  # negative subset (may be absent)
+  neg_subset <- tryCatch(NanoStringNCTools::subset(object, CodeClass == "Negative"), error = function(e) NULL)
+  has_neg <- !is.null(neg_subset) && tryCatch(nrow(fData(neg_subset)) > 0L, error = function(e) FALSE)
+
+  if (has_neg) {
+    negativeGeoMeans <- NanoStringNCTools::esBy(
+      neg_subset, GROUP = "Module",
+      FUN = function(x) assayDataApply(x, MARGIN = 2, FUN = ngeoMean, elt = "exprs")
+    )
+    colnames(negativeGeoMeans) <- paste0("NegGeoMean_", colnames(negativeGeoMeans))
+
+    negativeGeoSDs <- NanoStringNCTools::esBy(
+      neg_subset, GROUP = "Module",
+      FUN = function(x) assayDataApply(x, MARGIN = 2, FUN = ngeoSD, elt = "exprs")
+    )
+    colnames(negativeGeoSDs) <- paste0("NegGeoSD_", colnames(negativeGeoSDs))
+
+    means_and_SDs <- cbind(negativeGeoMeans, negativeGeoSDs)
+    pData(object) <- cbind(pData(object), means_and_SDs[row.names(pData(object)), , drop = FALSE])
+
+    LOQ_df <- do.call(cbind, lapply(modules, function(module) {
+      module_cols <- paste0(c("NegGeoMean_", "NegGeoSD_"), module)
+      if (!all(module_cols %in% colnames(pData(object)))) {
+        out <- data.frame(rep(loq_min, nrow(pData(object))))
+        colnames(out) <- paste0("LOQ_", module)
+        return(out)
+      }
+      loq_module <- data.frame(apply(pData(object)[, module_cols, drop = FALSE], 1, function(i) {
+        pmax(loq_min, (i[1] * (i[2]^n)))
+      }))
+      colnames(loq_module) <- paste0("LOQ_", module)
+      loq_module
+    }))
+
+    # Harmonize LOQ_df colnames with modules
+    if (ncol(LOQ_df) > 0L) {
+      if (length(modules) != ncol(LOQ_df)) modules <- rep_len(modules, ncol(LOQ_df))
+      colnames(LOQ_df) <- paste0("LOQ_", modules)
+    }
+
+  } else {
+    LOQ_df <- as.data.frame(matrix(loq_min, nrow = nrow(pData(object)), ncol = length(modules)))
+    if (ncol(LOQ_df) > 0L) {
+      if (length(modules) != ncol(LOQ_df)) modules <- rep_len(modules, ncol(LOQ_df))
+      colnames(LOQ_df) <- paste0("LOQ_", modules)
+    }
+  }
+
+  # Attach LOQ column(s) to pData(object)
+  if (ncol(LOQ_df) == 0L) {
+    # nothing to attach
+  } else if (ncol(LOQ_df) == 1L) {
+    pData(object)[[colnames(LOQ_df)]] <- LOQ_df[row.names(pData(object)), , drop = TRUE]
+  } else {
+    pData(object) <- cbind(pData(object), LOQ_df[row.names(pData(object)), , drop = FALSE])
+  }
+
+  # Normalize LOQ_df names for downstream lookups
+  if (ncol(LOQ_df) > 0L) colnames(LOQ_df) <- gsub("^LOQ_", "", colnames(LOQ_df))
+
+  # Aggregate counts only for Probe feature type
+  if (do_aggregate) {
+    object <- aggregateCounts(object, FUN = as.character(agg_function))
+    if (!("Module" %in% colnames(fData(object)))) fData(object)$Module <- "All"
+  }
+
+  # Zero-feature escape hatch
+  if (nrow(fData(object)) == 0L) {
+    loq_mat <- matrix(FALSE, nrow = 0L, ncol = ncol(exprs(object)))
+    colnames(loq_mat) <- colnames(object)
+    rownames(loq_mat) <- character(0)
+    pData(object)$GenesDetected <- 0L
+    if (return_matrix) return(loq_mat)
+    assayDataElement(object, elt = elt) <- .ensure_feat_samp(object, loq_mat, elt)
+
+    return(object)
+  }
+
+  # Build LOQ logical matrix
+  modules_now <- unique(as.character(fData(object)$Module))
+  modules_now <- modules_now[!is.na(modules_now)]
+  if (length(modules_now) == 0L) modules_now <- "All"
+
+  loq_mat_list <- lapply(modules_now, function(module) {
+    module_logic <- fData(object)[["Module"]] == module
+    loq_col <- if (module %in% colnames(LOQ_df)) module else {
+      if ("All" %in% colnames(LOQ_df)) "All" else colnames(LOQ_df)[1]
+    }
+    t(esApply(object[module_logic, ], MARGIN = 1, FUN = function(x) x > LOQ_df[, loq_col]))
+  })
+  loq_mat <- do.call(rbind, loq_mat_list)
+
+  # Restore order
+  loq_mat <- loq_mat[rownames(object), , drop = FALSE]
+  loq_mat <- loq_mat[, colnames(object), drop = FALSE]
+
+  # Summaries
+  pData(object)$GenesDetected    <- colSums(loq_mat, na.rm = TRUE)
+  fData(object)$DetectedSegments <- rowSums(loq_mat, na.rm = TRUE)
+  fData(object)$DetectionRate    <- fData(object)$DetectedSegments / nrow(pData(object))
+
+  if (return_matrix) return(loq_mat)
+  assayDataElement(object, elt = elt) <- loq_mat
+  return(object)
+}
+
+
+
+  #start limit of qunatification analysis
+  loq_data <- getGenesAboveLOQ(probe_data_qc, 
+                               loq_critical=Parameters$loqCutoff, 
+                               loq_min = 2, 
+                               n = 2)
+
+  # >>> MOD: carry modality in pheno
+  pData(loq_data)$Modality <- modality
+
+  # Define QC table for Probe QC
+  Probeloq_summary <- data.frame(beforeLOQ= length(rownames(probe_data_qc)),
+                                afterLOQ = length(rownames(loq_data)),
+                                totalbelowLOQ = length(rownames(probe_data_qc))-length(rownames(loq_data)))
+
+  probe_loq<-DT::datatable(
+     Probeloq_summary[, ],
+     extensions = c("Buttons", "Scroller", "FixedColumns"),
+     options = dt_params)
+
+  print(probe_loq)
+
+  pData(loq_data)$FeatureDetectionRate <- pData(loq_data)$GenesDetected/nrow(loq_data)
+  pData(loq_data)$FeatureDetectionBin <- cut(pData(loq_data)$FeatureDetectionRate,
+          breaks = c(-1e-16, 0.01, 0.05, 0.1, 0.15, 1), #-1e-16 to include zeros
+          labels = c("<1%", "1-5%", "5-10%", "10-15%", ">15%"))
+
+  #nested function
+  getColorPalette <- function(input, start = 1 , custom = NULL, method = "Map"){
+    if(!inherits(input, "data.frame")) stop("input must be a data.frame")
+    if(!is.null(start)) {
+      if (!inherits(start, "numeric")) stop("start must be numeric.")
+      if (start %% 1 != 0) stop(paste0("The start given, ", start, " is not an integer."))
+      if (start < 1) stop("start must be >= 1.")
+    }
+    if(!is.null(custom)) {
+      if(!inherits(custom, "character")) stop("custom color palette must be a vector of mode character")
+      if(length(custom) < 1) stop("custom must be at least length 1")
+      if(is.vector(custom) & is.list(custom)) stop("custom must be a vector of mode character, not a list")
+    }
+    if(!method %in% c("Map","Main","Other")) stop("method must be one of: 'Main', 'Map', or 'Other'")
+
+    l <- start
+    input <- as.data.frame(input)
+    color_pal <- list()
+    input[] <- lapply(input, factor)
+    for (i in 1:ncol(input)) {
+      input[, i] <- factor(input[, i], levels = levels(factor(input[, i])), order = TRUE)
+      pal <- report_pals(method = method,
+                         n = length(levels(factor(input[, i]))),
+                         start = l,
+                         custom = custom)
+      names(pal) <- levels(input[, i])
+      l <- l + length(levels(input[, i]))
+      color_pal[[length(color_pal) + 1]] <- pal
+    }
+    names(color_pal) <- names(input)
+    return(color_pal)
+  }
+
+  #Helper function:
+  report_pals <- function(method = NULL, n = NULL, start = NULL, custom = NULL) {
+    if(!is.null(custom)) {
+      pal <- custom
+    } else {
+      if(method == "Main") {
+        pal <- c("#3A6CA1", "#FFD861", "#CF4244", "#47BAB4", "#474747", "#EB739E", "#318026", "#A66293", "#F28E2B", "#8F6954")
+      } else if(method == "Map") {
+        pal <- c("#3A6CA1", "#FFD861", "#D86769", "#AEE8E2", "#999999", "#FABFD2", "#318026", "#A66293", "#F28E2B", "#E3C0AC",
+                 "#A0CBE8", "#9E7E20", "#FFBFBD", "#2CABA3", "#474747", "#EB739E", "#A0E391", "#E8C1DE", "#FCB36A", "#B0846B")
+      } else if(method == "Other") {
+        pal <- c("#3A6CA1", "#FFD861", "#D86769", "#AEE8E2", "#999999", "#FABFD2", "#318026", "#A66293", "#F28E2B", "#E3C0AC",
+                 "#A0CBE8", "#9E7E20", "#FFBFBD", "#2CABA3", "#474747", "#EB739E", "#A0E391", "#E8C1DE", "#FCB36A", "#B0846B")
+      }
+    }
+    ntot <- n + start - 1
+    if(ntot > length(pal)) {
+      pal <- rep(pal, ceiling(ntot / length(pal)))
+    }
+    return(pal[seq(start, ntot)])
+  }
+
+  # set report color palette
+  pal_main <- getColorPalette(pData(Dataset)[, factors_of_interest[c(2:length(factors_of_interest),1)]], method = "Main")
+
+  #pick segmentation strategy to color by from pData
+  Ind<-which(factors_of_interest==segment_id)
+
+  p <- ggplot(pData(loq_data),
+         aes(x = FeatureDetectionBin)) +
+      geom_bar(aes_string(fill = gene_detection_rate_color_by)) +
+      geom_text(stat = "count", aes(label = ..count..), vjust = -0.5) +
+      theme_bw() +
+      scale_fill_manual(values =  c("dodgerblue1", "firebrick1","magenta2", "palegreen1")) + 
+      scale_x_discrete(drop=FALSE) +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+      labs(x = "Gene Detection Rate",
+           y = "Segments, #",
+           fill = "class",
+           title = "Segments above LOQ")
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "segments_with_x_above_LOQ.svg"), mod_tag), width=5, height=4) # >>> MOD
+  print(p)
+
+  # >>> MOD: fix precedence (was !x >= y)
+  low_content_segments <- pData(loq_data)$FeatureDetectionRate < loq_segment_filter_proportion
+  low_content_Ids <- rownames(pData(loq_data))[low_content_segments]
+  high_content_Ids <- rownames(pData(loq_data))[!low_content_segments]
+  # save these to probe_data as QC flags for graphing in the sankey diagram
+  # save these to probe_data as QC flags for graphing in the sankey diagram (safe indexing)
+if (!"QC" %in% colnames(pData(Dataset))) {
+  pData(Dataset)$QC <- NA_character_
+}
+# drop NA ids and restrict to rows that exist in Dataset
+low_content_Ids <- low_content_Ids[!is.na(low_content_Ids)]
+if (length(low_content_Ids) > 0L) {
+  idx <- rownames(pData(Dataset)) %in% low_content_Ids
+  if (any(idx)) pData(Dataset)$QC[idx] <- "WARNING"
+}
+
+# (optional) also reflect this in probe_data_qc if you want consistency there, too:
+if (!"QC" %in% colnames(pData(probe_data_qc))) {
+  pData(probe_data_qc)$QC <- NA_character_
+}
+if (length(low_content_Ids) > 0L) {
+  idx2 <- rownames(pData(probe_data_qc)) %in% low_content_Ids
+  if (any(idx2)) pData(probe_data_qc)$QC[idx2] <- "WARNING"
+}
+
+  saveRDS(object=Dataset, file=suffix_file(file.path(object_dir, "probe_data.RDS"), mod_tag))  # >>> MOD
+
+  #make data table
+  segQCresults <- pData(probe_data_qc)[["QC"]]
+
+  segQC_summary <- data.frame(Passed = length(high_content_Ids) ,
+                                Fail = length(low_content_Ids))
+
+  seg_sums<-DT::datatable(
+     segQC_summary[, ],
+     extensions = c("Buttons", "Scroller", "FixedColumns"),
+     options = dt_params)
+
+  print(seg_sums)
+
+  # remove low content segments from the data
+  loq_data <- loq_data[, !low_content_segments]
+  passed_loq_filter_segment <- dim(loq_data)
+
+  # Recalculate proportions in filtered dataset
+  fData(loq_data)$DetectedSegments <-
+   rowSums(assayDataElement(loq_data, elt = "loq_mat"), na.rm = TRUE)
+  fData(loq_data)$DetectionRate <-
+      fData(loq_data)$DetectedSegments / nrow(pData(loq_data))
+
+  # Preparing summary data.frame
+  the_proportions <- c(0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5)
+  plot_detect <- data.frame(Freq=100*the_proportions)
+  plot_detect$Number <-  unlist(lapply(the_proportions, function(x){
+      sum(fData(loq_data)$DetectionRate >= x)
+      }))
+  plot_detect$Rate <- plot_detect$Number / nrow(fData(loq_data))
+  rownames(plot_detect) <- plot_detect$Freq
+
+  # Creating ggplot object
+  p <- ggplot(plot_detect, aes(x = as.factor(Freq), y = Rate, fill = Rate)) +
+    geom_bar(stat = 'identity') +
+    geom_text(aes(label = formatC(Number, format = 'd', big.mark = ',')),
+              vjust=1.6, color = 'black', size = 4) +
+    scale_fill_gradient2(low = 'orange2', mid = 'lightblue',
+                         high = 'dodgerblue3', midpoint = 0.65,
+                         limits = c(0,1),
+                         labels = scales::percent) +
+    theme_bw() +
+    scale_y_continuous(labels = scales::percent, limits = c(0,1),
+                       expand = expansion(mult = c(0, 0))) +
+    labs(x = '% of Segments',
+         y = 'Genes Detected, % of Panel > LOQ',
+         title = 'Features ≥ LOQ across segments')
+
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "features_with_x_above_LOQ.svg"), mod_tag), width=5, height=4) # >>> MOD
+  print(p)
+
+  # set threshold for segment QC and filter to segments with reasonable target detection
+  target_data <- loq_data[fData(loq_data)$DetectionRate > loq_feature_filter_proportion |
+                           fData(loq_data)$Negative==TRUE |
+                           fData(loq_data)$TargetName %in% allow_list, ]
+
+  # Set targets without the negative probe for reporting purposes
+  target_data_no_negative <- loq_data[fData(loq_data)$DetectionRate > loq_feature_filter_proportion |
+                           fData(loq_data)$TargetName %in% allow_list, ]
+  passed_loq_filter_features <- dim(target_data_no_negative)
+
+  # >>> MOD: carry modality
+  pData(target_data)$Modality <- modality
+
+  #identify pheno data set
+  pheno_data_post_filter <- pData(loq_data)
+  pheno_data_post_filter[is.na(pheno_data_post_filter)] <- "NA"
+
+  sample_overview <- pheno_data_post_filter %>% dplyr::select(eval(factors_of_interest)) %>% plyr::count()
+  sample_overview_set <- gather_set_data(sample_overview, 1:length(factors_of_interest))
+
+  colors<- c("dodgerblue1", "firebrick1","magenta2", "palegreen1")
+
+  # Plot SanKey
+  p <- ggplot(data=sample_overview_set, 
+              aes(x, id=id, split=y, value=freq)) + 
+      geom_parallel_sets(aes_string(fill=sankey_focal_factor), alpha=0.5) + 
+      geom_parallel_sets_axes(axis.width = 0.2) +
+      geom_parallel_sets_labels(color = "white", size = 2.5) +
+      theme_classic(base_size = 12) + 
+      theme(legend.position = "bottom",
+            axis.ticks.y = element_blank(),
+            axis.line = element_blank(),
+            axis.text.y = element_blank()) +
+      scale_y_continuous(expand = expansion(0)) + 
+      scale_x_discrete(expand = expansion(c(0, 0.2))) +
+      scale_fill_manual(values = colors) +
+      labs(x = "", y = "", title = "Sample Overview (post-QC)") +
+      annotate(geom = "segment", x = length(factors_of_interest) + 0.25,
+               xend = length(factors_of_interest) + 0.25,
+               y = round_any(nrow(pheno_data_post_filter)/10, 10),
+               yend = round_any(nrow(pheno_data_post_filter)/10, 10) + 
+                round_any(nrow(pheno_data_post_filter)/4, 25), lwd = 2) +
+      annotate(geom = "text", x = length(factors_of_interest) + 0.35,
+               y = round_any(nrow(pheno_data_post_filter)/10, 10) +
+                round_any(nrow(pheno_data_post_filter)/4, 25)/2, 
+               angle = 270, size = 5, hjust = 0.5,
+               label = paste0(round_any(nrow(pheno_data_post_filter)/4, 25), " segments"))
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "SanKey_afterQC.svg"), mod_tag), width=3, height=3) # >>> MOD
+  print(p)
+
+  if("QC" %in% factors_of_interest) {
+   factors_of_interest <- setdiff(factors_of_interest, "QC")
+  }
+
+  if(neg_norm==TRUE){
+    target_data <- normalize(target_data, norm_method = "neg", 
+                           fromElt = "exprs", toElt = "neg_norm")
+    assayDataElement(object = target_data, elt = "log_neg") <-
+      assayDataApply(target_data, 2, FUN = log, base = 2, elt = "neg_norm")
+  }
+
+ 
+
+
+
+  target_data <- normalize(target_data, 
+                           norm_method = "quant", 
+                           fromElt = "exprs",
+                           toElt = "q_norm",
+                           desiredQuantile = 0.75)
+
+
+
+assayDataElement(object = target_data, elt = "log_q") <-
+    assayDataApply(target_data, 2, FUN = log, base = 2, elt = "q_norm")
+
+target_data <- normalize(target_data, norm_method = "subtractBackground", 
+                        fromElt = "exprs", toElt = "background_subtraction")
+
+assayDataElement(target_data, "background_subtraction") <- 
+            assayDataElement(target_data, elt= "background_subtraction") + 1
+
+assayDataElement(object = target_data, elt = "log_background_subtraction") <-
+   assayDataApply(target_data, 2, FUN = log, base = 2, elt = "background_subtraction")
+
+
+
+
+target_data <- normalize(target_data, norm_method = "quant",
+                         fromElt = "background_subtraction", desiredQuantile = 0.75, toElt = "q_backSub_norm")
+
+
+assayDataElement(object = target_data, elt = "log_backSub_q") <-
+    assayDataApply(target_data, 2, FUN = log, base = 2, elt = "q_backSub_norm")
+
+
+
+# target_data <- normalize(target_data, 
+#                          norm_method = "quant", 
+#                          fromElt = "Nuclei",
+#                          toElt = "nuc_q_norm",
+#                          desiredQuantile = 0.75)
+# 
+# assayDataElement(object = target_data, elt = "nuc_log_q") <-
+#     assayDataApply(target_data, 2, FUN = log, base = 2, elt = "nuc_q_norm")
+
+
+
+  saveRDS(object=target_data, file=suffix_file(file.path(object_dir, "target_data.RDS"), mod_tag))  # >>> MOD
+
+  negativeProbefData <- subset(fData(target_data), CodeClass == "Negative")
+  neg_probes <- unique(negativeProbefData$TargetName)
+
+  # Graph Q3 value vs negGeoMean of Negatives
+  ann_of_interest <- ann_of_interest
+  Stat_data <- 
+      data.frame(row.names = colnames(exprs(target_data)),
+                 Segment = colnames(exprs(target_data)),
+                 Annotation = pData(target_data)[, ann_of_interest],
+                 Q3 = unlist(apply(exprs(target_data), 2,
+                                   quantile, 0.75, na.rm = TRUE)),
+                 NegProbe = exprs(target_data)[neg_probes, ])
+  Stat_data_m <- melt(Stat_data, measure.vars = c("Q3", "NegProbe"),
+                      variable.name = "Statistic", value.name = "Value")
+
+  plt1 <- ggplot(Stat_data_m,
+                 aes(x = Value, fill = Statistic)) +
+      geom_histogram(bins = 40) + theme_bw() +
+      scale_x_continuous(trans = "log2") +
+      facet_wrap(~Annotation, nrow = 1) + 
+      scale_fill_brewer(palette = 3, type = "qual") +
+      labs(x = "Counts", y = "Segments, #", title = "Q3 vs NegProbe (counts)")
+
+  plt2 <- ggplot(Stat_data,
+                 aes(x = NegProbe, y = Q3, color = Annotation)) +
+    scale_fill_manual(values=c("dodgerblue1", "firebrick1","magenta2", "palegreen1"))+
+      geom_abline(intercept = 0, slope = 1, lty = "dashed", color = "darkgray") +
+      geom_point() + guides(color = "none") + theme_bw() +
+      scale_x_continuous(trans = "log2") + 
+      scale_y_continuous(trans = "log2") +
+      theme(aspect.ratio = 1) +
+      labs(x = "Negative Probe GeoMean, Counts", y = "Q3 Value, Counts", title = "Q3 vs NegProbe")
+
+  plt3 <- ggplot(Stat_data,
+                 aes(x = NegProbe, y = Q3 / NegProbe, color = Annotation)) +
+      geom_hline(yintercept = 1, lty = "dashed", color = "darkgray") +
+      geom_point() + theme_bw() +
+      scale_x_continuous(trans = "log2") + 
+      scale_y_continuous(trans = "log2") +
+      theme(aspect.ratio = 1) +
+      labs(x = "Negative Probe GeoMean, Counts", y = "Q3/NegProbe Value, Counts", title = "Q3/NegProbe")
+
+  btm_row <- plot_grid(plt2, plt3, nrow = 1, labels = c("B", ""),
+                       rel_widths = c(0.43,0.57))
+  p<-plot_grid(add_mod_prefix_title(plt1), add_mod_prefix_title(btm_row), ncol = 1, labels = c("A", ""))  # >>> MOD wrap with modality
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0("q3_counts.svg")), mod_tag), width=7, height=5)  # >>> MOD
+  print(p)
+
+  negativeProbefData <- subset(fData(target_data), CodeClass == "Negative")
+  neg_probes <- unique(negativeProbefData$TargetName)
+
+  # # Graph Q3 value vs negGeoMean of Negatives for nuclei
+  # ann_of_interest <- ann_of_interest
+  # Stat_data <- 
+  #     data.frame(row.names = colnames(exprs(target_data)),
+  #                Segment = colnames(exprs(target_data)),
+  #                Annotation = pData(target_data)[, ann_of_interest],
+  #                Q3 = unlist(apply(target_data@assayData$AOINucleiCount, 2,
+  #                                  quantile, 0.75, na.rm = TRUE)),
+  #                NegProbe = target_data@assayData$nuclei[neg_probes, ])
+  # Stat_data_m <- melt(Stat_data, measure.vars = c("Q3", "NegProbe"),
+  #                     variable.name = "Statistic", value.name = "Value")
+  # 
+  # plt1 <- ggplot(Stat_data_m,
+  #                aes(x = Value, fill = Statistic)) +
+  #     geom_histogram(bins = 40) + theme_bw() +
+  #     scale_x_continuous(trans = "log2") +
+  #     facet_wrap(~Annotation, nrow = 1) + 
+  #     scale_fill_brewer(palette = 3, type = "qual") +
+  #     labs(x = "Counts", y = "Segments, #", title = "Nuclei Q3 vs NegProbe (counts)")
+  # 
+  # plt2 <- ggplot(Stat_data,
+  #                aes(x = NegProbe, y = Q3, color = Annotation)) +
+  #     geom_abline(intercept = 0, slope = 1, lty = "dashed", color = "darkgray") +
+  #     geom_point() + guides(color = "none") + theme_bw() +
+  #     scale_x_continuous(trans = "log2") + 
+  #     scale_y_continuous(trans = "log2") +
+  #     theme(aspect.ratio = 1) +
+  #     labs(x = "Negative Probe GeoMean, Counts", y = "Q3 Value, Counts", title = "Nuclei Q3 vs NegProbe")+
+  #     scale_color_manual(values=c("dodgerblue1", "firebrick1","magenta2", "palegreen1"))
+  # 
+  # plt3 <- ggplot(Stat_data,
+  #                aes(x = NegProbe, y = Q3 / NegProbe, color = Annotation)) +
+  #     geom_hline(yintercept = 1, lty = "dashed", color = "darkgray") +
+  #     geom_point() + theme_bw() +
+  #     scale_x_continuous(trans = "log2") + 
+  #     scale_y_continuous(trans = "log2") +
+  #     theme(aspect.ratio = 1) +
+  #     labs(x = "Negative Probe GeoMean, Counts", y = "Q3/NegProbe Value, Counts", title = "Nuclei Q3/NegProbe")+
+  #     scale_color_manual(values=c("dodgerblue1", "firebrick1","magenta2", "palegreen1"))
+  # 
+  # btm_row <- plot_grid(plt2, plt3, nrow = 1, labels = c("B", ""),
+  #                      rel_widths = c(0.43,0.57))
+  # p<-plot_grid(add_mod_prefix_title(plt1), add_mod_prefix_title(btm_row), ncol = 1, labels = c("A", ""))  # >>> MOD
+  # ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0("nuc_q3_counts.svg")), mod_tag), width=10, height=6)  # >>> MOD
+  # print(p)
+
+  #nested function
+  plotPairs <- function(dat, color_by, color_scale=NULL){
+   n <- ncol(dat)
+   p <- dat %>% ggpairs(.,
+      mapping = aes_string(colour=color_by, alpha=0.5),
+      columns=1:n, progress=FALSE,
+      lower = list(continuous = wrap("smooth", alpha=0.3, size=0.3),
+                   combo=wrap("facethist", bins=30))
+    ) + theme_bw()
+
+   if(!is.null(color_scale)){
+    p <- p +
+     scale_color_manual(values=color_scale) +
+     scale_fill_manual(values=color_scale)
+   }
+   return(p)
+  }
+ 
+  # Combine annotations, Q3 intensity, and background into a data.frame
+  df <- pData(target_data) %>% dplyr::select(all_of(factors_of_interest))
+
+  q3_intensity <- data.frame(Q3=unlist(apply(exprs(target_data), 2,
+                                 quantile, 0.75, na.rm = TRUE)))
+
+  negative_probes <- filter(fData(target_data), Negative==TRUE)$TargetName
+
+  if(length(negative_probes)<1L){
+    stop("At least 1 negative probe is expected.")
+  } else if(length(negative_probes)<=1L){
+    neg_moment <- data.frame(exprs(target_data)[negative_probes,])
+    colnames(neg_moment) <- gsub("-", ".", negative_probes)
+  } else {
+    neg_moment <- data.frame(t(exprs(target_data)[negative_probes,]))
+  }
+
+  if(!all(row.names(df)==row.names(q3_intensity)) | !all(row.names(df)==row.names(neg_moment))){
+    stop("Check row names")
+  } else {
+    signal_intensity <- cbind(df, q3_intensity, neg_moment)
+    signal_intensity <- signal_intensity %>% as_tibble() %>% tibble::add_column("Sample_ID"=row.names(signal_intensity), .before=1) %>% as.data.frame()
+  }
+  negative_probes_dots <- gsub("-", ".", negative_probes)
+  signal_intensity_long <- 
+   tidyr::pivot_longer(signal_intensity, 
+                       cols=c(Q3, all_of(negative_probes_dots)), 
+                       names_to="Metric", values_to="value")
+
+  # Save pairs plot graphs to disc for later download
+  facs_to_graph <- factors_of_interest_non_numeric[1]
+
+  pairs_plots <- list()
+  for(fac in facs_to_graph) {
+   p <- plotPairs(dat=signal_intensity %>%
+                    dplyr::select(Q3, c(all_of(negative_probes_dots), 
+                                        all_of(fac))), 
+                  color_by=fac, color_scale = pal_main[[fac]])
+   p <- add_mod_prefix_title(p)  # >>> MOD
+   ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0("pairs_", fac, ".svg")), mod_tag), width=10, height=6)  # >>> MOD
+   pairs_plots[[fac]] <- p
+   print(p)
+  }
+
+  log_q<-target_data@assayData$log_q
+  colnames(log_q)<-target_data@phenoData@data$aoi
+  melt_nucq3<- melt(log_q)
+
+  p<-ggplot(melt_nucq3, aes(x=Var2, y=value, color=Var2 ))+
+    ggtitle("Plot of nuclei, q3, log normalized Data")+
+    geom_violin(alpha=0.5, bw=0.5)+
+    geom_boxplot(width=0.1)
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0("violin_normalization.svg")), mod_tag), width=10, height=6)  # >>> MOD
+  print(p)
+
+}
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+```{r}
+run_qc_protein <- function(Dataset, Parameters, segment_id, neg_norm = FALSE, modality = NULL) {
+  # --- modality handling + helpers
+  infer_modality <- function(x) {
+    ft <- tryCatch(featureType(x), error = function(e) NA_character_)
+    assay_type <- tryCatch(as.character(experimentData(x)@other$AssayType), error = function(e) NA_character_)
+    if (!is.na(ft) && grepl("protein|antibody", ft, ignore.case = TRUE)) return("Protein")
+    if (!is.na(assay_type) && grepl("protein", assay_type, ignore.case = TRUE)) return("Protein")
+    "RNA"
+  }
+  if (is.null(modality)) {
+    modality <- infer_modality(Dataset)                # auto-infer when not provided
+  } else {
+    modality <- match.arg(modality, c("RNA","Protein"))
+  }
+  mod_tag   <- tolower(modality)   # "rna" | "protein"
+  mod_label <- toupper(modality)   # "RNA" | "PROTEIN"
+
+  `%||%` <- function(a,b) if (is.null(a) || identical(a, "")) b else a
+  suffix_file <- function(path, tag) {
+    d <- dirname(path); b <- basename(path)
+    b2 <- if (grepl("\\.", b)) sub("(.*)\\.(.+)$", paste0("\\1_", tag, ".\\2"), b) else paste0(b, "_", tag)
+    file.path(d, b2)
+  }
+  add_mod_prefix_title <- function(p, label = mod_label) {
+    if (inherits(p, "ggmatrix")) return(p + ggplot2::ggtitle(paste0("[", label, "]")))
+    if (inherits(p, "ggplot")) {
+      current <- tryCatch(p$labels$title, error = function(e) NULL)
+      if (is.null(current) || identical(current, "")) return(p + ggplot2::labs(title = paste0("[", label, "]")))
+      return(p + ggplot2::labs(title = paste0("[", label, "] ", current)))
+    }
+    p
+  }
+  ggsaver <- function(plot, filename, ...) ggplot2::ggsave(filename = filename, plot = plot, ...)
+
+  #shift all number then 1 to one so when log normalized they will be 0.
+
+if (identical(modality, "RNA")) {
+  probe_data_qc <- shiftCountsOne(Dataset, useDALogic = TRUE)
+} else {
+  # Protein modality: do not apply RNA-only shift
+  probe_data_qc <- Dataset
+}
+ 
+  
+    # Ensure matrix is features x samples *and* force exact dimnames to match exprs(obj)
+  .ensure_feat_samp <- function(obj, m, name = "matrix") {
+    m <- as.matrix(m)
+    ex <- exprs(obj)
+    feat <- nrow(ex); samp <- ncol(ex)
+
+    if (identical(dim(m), c(feat, samp))) {
+      dimnames(m) <- dimnames(ex)  # force exact rn/cn
+      return(m)
+    }
+    if (identical(dim(m), c(samp, feat))) {
+      m <- t(m)
+      dimnames(m) <- dimnames(ex)  # force exact rn/cn after transpose
+      return(m)
+    }
+    stop(sprintf("%s has dims %s but expected %dx%d (features x samples).",
+                 name, paste(dim(m), collapse = "x"), feat, samp))
+  }
+
+  
+  
+  
+  #first make sure phenotype data is categorical
+  
+  # Save this as a data frame
+  qc_param_tab <- data.frame(Parameter=names(GeomxTools:::DEFAULTS), 'Default value'=as.numeric(GeomxTools:::DEFAULTS), 'Actual value'=as.numeric(Parameters))
+
+  # >>> MOD: pass modality into Dataset pheno for traceability
+  pData(Dataset)$Modality <- modality
+
+  #nested function
+  makeQCHistogram <- function(object, annotation_col=NULL, bins=NULL, fill_by=NULL, xintercept=NULL, scale_trans=NULL){
+  plot_df <- sData(object)
+
+  # Guard: skip if x column doesn't exist
+  if (is.null(annotation_col) || !(annotation_col %in% colnames(plot_df))) {
+    warning(sprintf("Column '%s' not found in sData(); skipping histogram.", annotation_col))
+    return(invisible(ggplot() + ggplot2::ggtitle(paste0("[", mod_label, "] missing: ", annotation_col))))
+  }
+
+  # Guard: drop fill if it's missing
+  if (!is.null(fill_by) && !(fill_by %in% colnames(plot_df))) {
+    warning(sprintf("Fill column '%s' not found; proceeding without fill.", fill_by))
+    fill_by <- NULL
+  }
+
+  # Build aesthetics; keep backticks for columns with spaces like "Trimmed (%)"
+  x_expr <- paste0("`", annotation_col, "`")
+
+  plt <- ggplot(plot_df, aes_string(x = x_expr, fill = fill_by)) +
+    geom_histogram(bins = bins) +
+    geom_vline(xintercept = xintercept, lty = "dashed", color = "black") +
+    theme_bw() + guides(fill = "none") +
+    labs(x = annotation_col, y = "Segments, #", title = annotation_col) +
+    scale_fill_manual(values = c("dodgerblue1", "firebrick1","magenta2", "palegreen1"))
+
+  if (!is.null(fill_by)) {
+    plt <- plt + facet_wrap(as.formula(paste("~", fill_by)),
+                            nrow = length(unique(plot_df[, fill_by])))
+  }
+  if (!is.null(scale_trans)) {
+    plt <- plt + scale_x_continuous(trans = scale_trans)
+  }
+
+  plt <- add_mod_prefix_title(plt)
+  print(plt)
+  return(plt)
+}
+
+
+# Assess QC flags using setSegmentQCFlags
+probe_data_qc <- setSegmentQCFlags(probe_data_qc, qcCutoffs = Parameters)
+
+# Get QC flags and ensure it's a data.frame (matrix coercion-safe)
+QCResults <- protocolData(probe_data_qc)[["QCFlags"]]
+QCResults <- as.data.frame(QCResults, stringsAsFactors = FALSE)
+
+# Identify flag columns
+flag_columns <- colnames(QCResults)
+
+# Rowwise PASS/WARNING status
+QCStatus <- if (nrow(QCResults) > 0) {
+  apply(QCResults[, flag_columns, drop = FALSE], 1L,
+        function(x) ifelse(sum(x) == 0L, "PASS", "WARNING"))
+} else character(0)
+names(QCStatus) <- rownames(QCResults)
+
+# Column summaries
+QC_Summary <- data.frame(
+  Pass = colSums(!QCResults[, flag_columns, drop = FALSE]),
+  Flag = colSums( QCResults[, flag_columns, drop = FALSE])
+)
+
+# Totals
+QC_Summary["TOTAL FLAGS", ] <- c(sum(QCStatus == "PASS"), sum(QCStatus == "WARNING"))
+
+# Attach QC status to phenotype data
+pData(Dataset)$QC       <- QCStatus
+pData(probe_data_qc)$QC <- QCStatus
+
+
+  
+  
+  
+  dt_params$autoWidth <- FALSE
+  dt_params$buttons <-   list(
+    list(extend = "copy"),
+    list(extend = "csv", filename = paste0("SegmentQCSummary_", mod_tag, ".csv")),   # >>> MOD
+    list(extend = "excel", filename = paste0("SegmentQCSummary_", mod_tag, ".xlsx")) # >>> MOD
+  )
+
+  qc_sums<-DT::datatable(
+    QC_Summary[, ],
+    extensions = c("Buttons", "Scroller", "FixedColumns"),
+    options = dt_params)
+
+  print(qc_sums)
+
+  # Un-embed data frames from the QC data
+  for (column in colnames(sData(probe_data_qc))) {
+      if (inherits(sData(probe_data_qc)[,column], "data.frame") && ncol(sData(probe_data_qc)[,column])==1){
+          probe_data_qc@protocolData@data[,column] <- sData(probe_data_qc)[, column][,1]
+      }
+  }
+  # calculate the negative geometric means for each module (only if negatives exist)
+neg_subset_outer <- tryCatch(negativeControlSubset(probe_data_qc), error = function(e) NULL)
+has_neg_outer <- !is.null(neg_subset_outer) && tryCatch(nrow(fData(neg_subset_outer)) > 0L, error = function(e) FALSE)
+
+if (has_neg_outer) {
+  negativeGeoMeans <- esBy(
+    neg_subset_outer,
+    GROUP = "Module",
+    FUN = function(x) assayDataApply(x, MARGIN = 2, FUN = ngeoMean, elt = "exprs")
+  )
+
+  # Convert embedded matrix to df then to AnnotatedDataFrame
+  protocolData(probe_data_qc) <- as(
+    cbind(
+      as(protocolData(probe_data_qc), "data.frame"),
+      as.data.frame(negativeGeoMeans)
+    ),
+    "AnnotatedDataFrame"
+  )
+}
+
+# Here are the module names
+pkcs <- annotation(probe_data_qc)
+modules <- gsub(".pkc", "", pkcs)
+
+# Only try to shuttle NegGeoMean_* into/out of pData if we actually created them above
+if (has_neg_outer) {
+  negCols <- paste0("NegGeoMean_", modules)
+  # negCols come from sData if present; guard selection
+  sdat <- sData(probe_data_qc)
+  keep_idx <- which(colnames(sdat) %in% modules)
+  if (length(keep_idx) > 0) {
+    pData(probe_data_qc)[, negCols] <- sdat[, keep_idx, drop = FALSE]
+    # detatch neg_geomean columns ahead of aggregateCounts call
+    pData(probe_data_qc) <- pData(probe_data_qc)[, !colnames(pData(probe_data_qc)) %in% negCols, drop = FALSE]
+  }
+}
+
+
+ seg_qc_samples_to_remove <- names(QCStatus)[QCStatus != "PASS"]
+
+
+  probe_data_qc_for_seg_qc_plots <- probe_data_qc # for plotting (appendix) before filtering
+  pre_filter <- dim(probe_data_qc)
+
+  if(length(seg_qc_samples_to_remove)>0){
+    probe_data_qc <- probe_data_qc[,-which(colnames(probe_data_qc) %in% seg_qc_samples_to_remove)]
+  }
+  passed_seg_qc <- dim(probe_data_qc)
+
+  #start QC plots
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots,  
+                       annotation_col = "Trimmed (%)", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$percentTrimmed)
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "trimmed.svg"), mod_tag), width=3, height=3)  # >>> MOD
+
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                       annotation_col = "Aligned (%)", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$percentAligned)
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "aligned.svg"), mod_tag), width=3, height=3)  # >>> MOD
+
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                       annotation_col = "Saturated (%)", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$percentSaturation) +
+    labs(title = "Sequencing Saturation (%)",
+         x = "Sequencing Saturation (%)")
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "saturated.svg"), mod_tag), width=3, height=3) # >>> MOD
+
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                       annotation_col = "area", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$minArea)
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "area.svg"), mod_tag), width=3, height=3)  # >>> MOD
+
+  p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                       annotation_col = "AOINucleiCount", 
+                       fill_by = segment_id, 
+                       bins = 50,
+                       xintercept = Parameters$minNuclei)
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "Nuclei.svg"), mod_tag), width=3, height=3)  # >>> MOD
+
+ available_modules <- intersect(modules, colnames(sData(probe_data_qc_for_seg_qc_plots)))
+
+if (length(available_modules) == 0L) {
+  message("No module-level annotation columns present in sData(); skipping module histograms.")
+} else {
+  for (ann in available_modules) {
+    p <- makeQCHistogram(probe_data_qc_for_seg_qc_plots, 
+                         annotation_col = ann, 
+                         fill_by = segment_id, 
+                         bins = 50,
+                         xintercept = 2,
+                         scale_trans = "log10")
+    ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0(ann, ".svg")), mod_tag), width = 3, height = 3)
+  }
+}
+
+
+  # QC probes across remaining segments
+  # QC probes across remaining segments
+probe_data_qc <- setBioProbeQCFlags(probe_data_qc, qcCutoffs = Parameters, removeLocalOutliers = TRUE)
+
+# Pull flags and coerce safely to data.frame
+ProbeQCResults <- fData(probe_data_qc)[["QCFlags"]]
+ProbeQCResults <- as.data.frame(ProbeQCResults, stringsAsFactors = FALSE)
+n_feat <- if (!is.null(ProbeQCResults)) nrow(ProbeQCResults) else 0L
+
+if (n_feat == 0L) {
+  # No features/flags to summarize
+  ProbeQC_summary <- data.frame(Passed = 0L, Global = 0L, Local = 0L)
+  probe_sums <- DT::datatable(ProbeQC_summary[, ], extensions = c("Buttons","Scroller","FixedColumns"), options = dt_params)
+  print(probe_sums)
+} else {
+  # Identify flag columns by name; avoid [-1] and keep dimensions
+  has_col   <- function(df, nm) nm %in% colnames(df)
+  all_flag_cols <- colnames(ProbeQCResults)
+
+  # Global flag (if present), else all FALSE
+  global_flag <- if (has_col(ProbeQCResults, "GlobalGrubbsOutlier")) {
+    as.logical(ProbeQCResults[,"GlobalGrubbsOutlier", drop = TRUE])
+  } else rep(FALSE, n_feat)
+
+  # Local flags = everything except the global column (if any)
+  local_cols <- setdiff(all_flag_cols, "GlobalGrubbsOutlier")
+  local_mat  <- as.matrix(ProbeQCResults[, local_cols, drop = FALSE])
+  # rowSums on 0-col matrix returns 0 for each row (what we want)
+  local_any  <- rowSums(local_mat != 0) > 0
+
+  # Passed = no global and no local flags
+  passed_vec <- !(global_flag | local_any)
+
+  ProbeQC_summary <- data.frame(
+    Passed = sum(passed_vec, na.rm = TRUE),
+    Global = sum(global_flag, na.rm = TRUE),
+    Local  = sum(local_any & !global_flag, na.rm = TRUE)
+  )
+
+  probe_sums <- DT::datatable(ProbeQC_summary[, ],
+                              extensions = c("Buttons","Scroller","FixedColumns"),
+                              options = dt_params)
+  print(probe_sums)
+
+  # Remove flagged probes (guard columns)
+  keep_global <- if (has_col(ProbeQCResults, "GlobalGrubbsOutlier")) !ProbeQCResults[,"GlobalGrubbsOutlier", drop = TRUE] else rep(TRUE, n_feat)
+  keep_ratio  <- if (has_col(ProbeQCResults, "LowProbeRatio"))       !ProbeQCResults[,"LowProbeRatio",       drop = TRUE] else rep(TRUE, n_feat)
+
+  keep_idx <- which(keep_global & keep_ratio)
+  if (length(keep_idx) < n_feat) {
+    probe_data_qc <- probe_data_qc[keep_idx, ]  # subset features (rows)
+  }
+}
+
+passed_bioprobe_qc <- dim(probe_data_qc)
+
+
+  # remove flagged probes
+  probe_data_qc <- 
+   subset(probe_data_qc, 
+          fData(probe_data_qc)[["QCFlags"]][,c("LowProbeRatio")] == FALSE &
+           fData(probe_data_qc)[["QCFlags"]][,c("GlobalGrubbsOutlier")] == FALSE)
+  passed_bioprobe_qc <- dim(probe_data_qc)
+
+  #Nested Function
+  getGenesAboveLOQ <- function(object,
+                             elt = "loq_mat",
+                             return_matrix = FALSE,
+                             loq_critical = Parameters$loqCutoff,
+                             loq_min = 2,
+                             n = 2,
+                             agg_function = formals(GeomxTools::aggregateCounts)$FUN) {
+
+  if (!inherits(return_matrix, "logical")) stop("return_matrix must be logical.")
+  if (!is.numeric(loq_critical) || length(loq_critical) != 1 || loq_critical < 0) stop("loq_critical must be a single positive numeric.")
+  if (!is.numeric(loq_min)      || length(loq_min)      != 1 || loq_min      < 0) stop("loq_min must be a single positive numeric.")
+  if (!is.numeric(n)            || length(n)            != 1 || n            < 0) stop("n must be a single positive numeric.")
+  if (!return_matrix) {
+    if (!is.character(elt) || nchar(elt) == 0) stop("elt must be a non-empty character.")
+    if (!is.null(assayDataElement(object, elt = elt))) stop(sprintf("Assay data element %s already exists; choose a new elt.", elt))
+  }
+
+  ftype <- tryCatch(featureType(object), error = function(e) NA_character_)
+  do_aggregate <- identical(ftype, "Probe")  # Only probes get aggregated; others stay as-is
+
+  # Ensure a Module column exists; synthesize if missing
+  if (!("Module" %in% colnames(fData(object)))) {
+    fData(object)$Module <- "All"
+  }
+  modules <- unique(as.character(fData(object)$Module))
+  modules <- modules[!is.na(modules)]
+  if (length(modules) == 0L) {
+    modules <- "All"
+    if (nrow(fData(object)) > 0L) fData(object)$Module <- "All"
+  }
+
+  # negative subset (may be absent)
+  neg_subset <- tryCatch(NanoStringNCTools::subset(object, CodeClass == "Negative"), error = function(e) NULL)
+  has_neg <- !is.null(neg_subset) && tryCatch(nrow(fData(neg_subset)) > 0L, error = function(e) FALSE)
+
+  if (has_neg) {
+    negativeGeoMeans <- NanoStringNCTools::esBy(
+      neg_subset, GROUP = "Module",
+      FUN = function(x) assayDataApply(x, MARGIN = 2, FUN = ngeoMean, elt = "exprs")
+    )
+    colnames(negativeGeoMeans) <- paste0("NegGeoMean_", colnames(negativeGeoMeans))
+
+    negativeGeoSDs <- NanoStringNCTools::esBy(
+      neg_subset, GROUP = "Module",
+      FUN = function(x) assayDataApply(x, MARGIN = 2, FUN = ngeoSD, elt = "exprs")
+    )
+    colnames(negativeGeoSDs) <- paste0("NegGeoSD_", colnames(negativeGeoSDs))
+
+    means_and_SDs <- cbind(negativeGeoMeans, negativeGeoSDs)
+    pData(object) <- cbind(pData(object), means_and_SDs[row.names(pData(object)), , drop = FALSE])
+
+    LOQ_df <- do.call(cbind, lapply(modules, function(module) {
+      module_cols <- paste0(c("NegGeoMean_", "NegGeoSD_"), module)
+      if (!all(module_cols %in% colnames(pData(object)))) {
+        out <- data.frame(rep(loq_min, nrow(pData(object))))
+        colnames(out) <- paste0("LOQ_", module)
+        return(out)
+      }
+      loq_module <- data.frame(apply(pData(object)[, module_cols, drop = FALSE], 1, function(i) {
+        pmax(loq_min, (i[1] * (i[2]^n)))
+      }))
+      colnames(loq_module) <- paste0("LOQ_", module)
+      loq_module
+    }))
+
+    # Harmonize LOQ_df colnames with modules
+    if (ncol(LOQ_df) > 0L) {
+      if (length(modules) != ncol(LOQ_df)) modules <- rep_len(modules, ncol(LOQ_df))
+      colnames(LOQ_df) <- paste0("LOQ_", modules)
+    }
+
+  } else {
+    LOQ_df <- as.data.frame(matrix(loq_min, nrow = nrow(pData(object)), ncol = length(modules)))
+    if (ncol(LOQ_df) > 0L) {
+      if (length(modules) != ncol(LOQ_df)) modules <- rep_len(modules, ncol(LOQ_df))
+      colnames(LOQ_df) <- paste0("LOQ_", modules)
+    }
+  }
+
+  # Attach LOQ column(s) to pData(object)
+  if (ncol(LOQ_df) == 0L) {
+    # nothing to attach
+  } else if (ncol(LOQ_df) == 1L) {
+    pData(object)[[colnames(LOQ_df)]] <- LOQ_df[row.names(pData(object)), , drop = TRUE]
+  } else {
+    pData(object) <- cbind(pData(object), LOQ_df[row.names(pData(object)), , drop = FALSE])
+  }
+
+  # Normalize LOQ_df names for downstream lookups
+  if (ncol(LOQ_df) > 0L) colnames(LOQ_df) <- gsub("^LOQ_", "", colnames(LOQ_df))
+
+  # Aggregate counts only for Probe feature type
+  if (do_aggregate) {
+    object <- aggregateCounts(object, FUN = as.character(agg_function))
+    if (!("Module" %in% colnames(fData(object)))) fData(object)$Module <- "All"
+  }
+
+  # Zero-feature escape hatch
+  if (nrow(fData(object)) == 0L) {
+    loq_mat <- matrix(FALSE, nrow = 0L, ncol = ncol(exprs(object)))
+    colnames(loq_mat) <- colnames(object)
+    rownames(loq_mat) <- character(0)
+    pData(object)$GenesDetected <- 0L
+    if (return_matrix) return(loq_mat)
+    assayDataElement(object, elt = elt) <- .ensure_feat_samp(object, loq_mat, elt)
+
+    return(object)
+  }
+
+  # Build LOQ logical matrix
+  modules_now <- unique(as.character(fData(object)$Module))
+  modules_now <- modules_now[!is.na(modules_now)]
+  if (length(modules_now) == 0L) modules_now <- "All"
+
+  loq_mat_list <- lapply(modules_now, function(module) {
+    module_logic <- fData(object)[["Module"]] == module
+    loq_col <- if (module %in% colnames(LOQ_df)) module else {
+      if ("All" %in% colnames(LOQ_df)) "All" else colnames(LOQ_df)[1]
+    }
+    t(esApply(object[module_logic, ], MARGIN = 1, FUN = function(x) x > LOQ_df[, loq_col]))
+  })
+  loq_mat <- do.call(rbind, loq_mat_list)
+
+  # Restore order
+  loq_mat <- loq_mat[rownames(object), , drop = FALSE]
+  loq_mat <- loq_mat[, colnames(object), drop = FALSE]
+
+  # Summaries
+  pData(object)$GenesDetected    <- colSums(loq_mat, na.rm = TRUE)
+  fData(object)$DetectedSegments <- rowSums(loq_mat, na.rm = TRUE)
+  fData(object)$DetectionRate    <- fData(object)$DetectedSegments / nrow(pData(object))
+
+  if (return_matrix) return(loq_mat)
+  assayDataElement(object, elt = elt) <- loq_mat
+  return(object)
+}
+
+
+
+  #start limit of qunatification analysis
+  loq_data <- getGenesAboveLOQ(probe_data_qc, 
+                               loq_critical=Parameters$loqCutoff, 
+                               loq_min = 2, 
+                               n = 2)
+
+  # >>> MOD: carry modality in pheno
+  pData(loq_data)$Modality <- modality
+
+  # Define QC table for Probe QC
+  Probeloq_summary <- data.frame(beforeLOQ= length(rownames(probe_data_qc)),
+                                afterLOQ = length(rownames(loq_data)),
+                                totalbelowLOQ = length(rownames(probe_data_qc))-length(rownames(loq_data)))
+
+  probe_loq<-DT::datatable(
+     Probeloq_summary[, ],
+     extensions = c("Buttons", "Scroller", "FixedColumns"),
+     options = dt_params)
+
+  print(probe_loq)
+
+  pData(loq_data)$FeatureDetectionRate <- pData(loq_data)$GenesDetected/nrow(loq_data)
+  pData(loq_data)$FeatureDetectionBin <- cut(pData(loq_data)$FeatureDetectionRate,
+          breaks = c(-1e-16, 0.01, 0.05, 0.1, 0.15, 1), #-1e-16 to include zeros
+          labels = c("<1%", "1-5%", "5-10%", "10-15%", ">15%"))
+
+  #nested function
+  getColorPalette <- function(input, start = 1 , custom = NULL, method = "Map"){
+    if(!inherits(input, "data.frame")) stop("input must be a data.frame")
+    if(!is.null(start)) {
+      if (!inherits(start, "numeric")) stop("start must be numeric.")
+      if (start %% 1 != 0) stop(paste0("The start given, ", start, " is not an integer."))
+      if (start < 1) stop("start must be >= 1.")
+    }
+    if(!is.null(custom)) {
+      if(!inherits(custom, "character")) stop("custom color palette must be a vector of mode character")
+      if(length(custom) < 1) stop("custom must be at least length 1")
+      if(is.vector(custom) & is.list(custom)) stop("custom must be a vector of mode character, not a list")
+    }
+    if(!method %in% c("Map","Main","Other")) stop("method must be one of: 'Main', 'Map', or 'Other'")
+
+    l <- start
+    input <- as.data.frame(input)
+    color_pal <- list()
+    input[] <- lapply(input, factor)
+    for (i in 1:ncol(input)) {
+      input[, i] <- factor(input[, i], levels = levels(factor(input[, i])), order = TRUE)
+      pal <- report_pals(method = method,
+                         n = length(levels(factor(input[, i]))),
+                         start = l,
+                         custom = custom)
+      names(pal) <- levels(input[, i])
+      l <- l + length(levels(input[, i]))
+      color_pal[[length(color_pal) + 1]] <- pal
+    }
+    names(color_pal) <- names(input)
+    return(color_pal)
+  }
+
+  #Helper function:
+  report_pals <- function(method = NULL, n = NULL, start = NULL, custom = NULL) {
+    if(!is.null(custom)) {
+      pal <- custom
+    } else {
+      if(method == "Main") {
+        pal <- c("#3A6CA1", "#FFD861", "#CF4244", "#47BAB4", "#474747", "#EB739E", "#318026", "#A66293", "#F28E2B", "#8F6954")
+      } else if(method == "Map") {
+        pal <- c("#3A6CA1", "#FFD861", "#D86769", "#AEE8E2", "#999999", "#FABFD2", "#318026", "#A66293", "#F28E2B", "#E3C0AC",
+                 "#A0CBE8", "#9E7E20", "#FFBFBD", "#2CABA3", "#474747", "#EB739E", "#A0E391", "#E8C1DE", "#FCB36A", "#B0846B")
+      } else if(method == "Other") {
+        pal <- c("#3A6CA1", "#FFD861", "#D86769", "#AEE8E2", "#999999", "#FABFD2", "#318026", "#A66293", "#F28E2B", "#E3C0AC",
+                 "#A0CBE8", "#9E7E20", "#FFBFBD", "#2CABA3", "#474747", "#EB739E", "#A0E391", "#E8C1DE", "#FCB36A", "#B0846B")
+      }
+    }
+    ntot <- n + start - 1
+    if(ntot > length(pal)) {
+      pal <- rep(pal, ceiling(ntot / length(pal)))
+    }
+    return(pal[seq(start, ntot)])
+  }
+
+  # set report color palette
+  pal_main <- getColorPalette(pData(Dataset)[, factors_of_interest[c(2:length(factors_of_interest),1)]], method = "Main")
+
+  #pick segmentation strategy to color by from pData
+  Ind<-which(factors_of_interest==segment_id)
+
+  p <- ggplot(pData(loq_data),
+         aes(x = FeatureDetectionBin)) +
+      geom_bar(aes_string(fill = gene_detection_rate_color_by)) +
+      geom_text(stat = "count", aes(label = ..count..), vjust = -0.5) +
+      theme_bw() +
+      scale_fill_manual(values =  c("dodgerblue1", "firebrick1","magenta2", "palegreen1")) + 
+      scale_x_discrete(drop=FALSE) +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+      labs(x = "Gene Detection Rate",
+           y = "Segments, #",
+           fill = "class",
+           title = "Segments above LOQ")
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "segments_with_x_above_LOQ.svg"), mod_tag), width=5, height=4) # >>> MOD
+  print(p)
+
+
+
+
+
+  saveRDS(object=Dataset, file=suffix_file(file.path(object_dir, "probe_data.RDS"), mod_tag))  # >>> MOD
+
+  #make data table
+  segQCresults <- pData(probe_data_qc)[["QC"]]
+
+
+
+  # Recalculate proportions in filtered dataset
+  fData(loq_data)$DetectedSegments <-
+   rowSums(assayDataElement(loq_data, elt = "loq_mat"), na.rm = TRUE)
+  fData(loq_data)$DetectionRate <-
+      fData(loq_data)$DetectedSegments / nrow(pData(loq_data))
+
+  # Preparing summary data.frame
+  the_proportions <- c(0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5)
+  plot_detect <- data.frame(Freq=100*the_proportions)
+  plot_detect$Number <-  unlist(lapply(the_proportions, function(x){
+      sum(fData(loq_data)$DetectionRate >= x)
+      }))
+  plot_detect$Rate <- plot_detect$Number / nrow(fData(loq_data))
+  rownames(plot_detect) <- plot_detect$Freq
+
+  # Creating ggplot object
+  p <- ggplot(plot_detect, aes(x = as.factor(Freq), y = Rate, fill = Rate)) +
+    geom_bar(stat = 'identity') +
+    geom_text(aes(label = formatC(Number, format = 'd', big.mark = ',')),
+              vjust=1.6, color = 'black', size = 4) +
+    scale_fill_gradient2(low = 'orange2', mid = 'lightblue',
+                         high = 'dodgerblue3', midpoint = 0.65,
+                         limits = c(0,1),
+                         labels = scales::percent) +
+    theme_bw() +
+    scale_y_continuous(labels = scales::percent, limits = c(0,1),
+                       expand = expansion(mult = c(0, 0))) +
+    labs(x = '% of Segments',
+         y = 'Genes Detected, % of Panel > LOQ',
+         title = 'Features ≥ LOQ across segments')
+
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "features_with_x_above_LOQ.svg"), mod_tag), width=5, height=4) # >>> MOD
+  print(p)
+
+  # set threshold for segment QC and filter to segments with reasonable target detection
+  target_data <- loq_data[fData(loq_data)$DetectionRate > loq_feature_filter_proportion |
+                           fData(loq_data)$Negative==TRUE |
+                           fData(loq_data)$TargetName %in% allow_list, ]
+
+  # Set targets without the negative probe for reporting purposes
+  target_data_no_negative <- loq_data[fData(loq_data)$DetectionRate > loq_feature_filter_proportion |
+                           fData(loq_data)$TargetName %in% allow_list, ]
+  passed_loq_filter_features <- dim(target_data_no_negative)
+
+  # >>> MOD: carry modality
+  pData(target_data)$Modality <- modality
+
+  #identify pheno data set
+  pheno_data_post_filter <- pData(loq_data)
+  pheno_data_post_filter[is.na(pheno_data_post_filter)] <- "NA"
+
+  sample_overview <- pheno_data_post_filter %>% dplyr::select(eval(factors_of_interest)) %>% plyr::count()
+  sample_overview_set <- gather_set_data(sample_overview, 1:length(factors_of_interest))
+
+  colors<- c("dodgerblue1", "firebrick1","magenta2", "palegreen1")
+
+  # Plot SanKey
+  p <- ggplot(data=sample_overview_set, 
+              aes(x, id=id, split=y, value=freq)) + 
+      geom_parallel_sets(aes_string(fill=sankey_focal_factor), alpha=0.5) + 
+      geom_parallel_sets_axes(axis.width = 0.2) +
+      geom_parallel_sets_labels(color = "white", size = 2.5) +
+      theme_classic(base_size = 12) + 
+      theme(legend.position = "bottom",
+            axis.ticks.y = element_blank(),
+            axis.line = element_blank(),
+            axis.text.y = element_blank()) +
+      scale_y_continuous(expand = expansion(0)) + 
+      scale_x_discrete(expand = expansion(c(0, 0.2))) +
+      scale_fill_manual(values = colors) +
+      labs(x = "", y = "", title = "Sample Overview (post-QC)") +
+      annotate(geom = "segment", x = length(factors_of_interest) + 0.25,
+               xend = length(factors_of_interest) + 0.25,
+               y = round_any(nrow(pheno_data_post_filter)/10, 10),
+               yend = round_any(nrow(pheno_data_post_filter)/10, 10) + 
+                round_any(nrow(pheno_data_post_filter)/4, 25), lwd = 2) +
+      annotate(geom = "text", x = length(factors_of_interest) + 0.35,
+               y = round_any(nrow(pheno_data_post_filter)/10, 10) +
+                round_any(nrow(pheno_data_post_filter)/4, 25)/2, 
+               angle = 270, size = 5, hjust = 0.5,
+               label = paste0(round_any(nrow(pheno_data_post_filter)/4, 25), " segments"))
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, "SanKey_afterQC.svg"), mod_tag), width=3, height=3) # >>> MOD
+  print(p)
+
+  if("QC" %in% factors_of_interest) {
+   factors_of_interest <- setdiff(factors_of_interest, "QC")
+  }
+
+  if(neg_norm==TRUE){
+    target_data <- normalize(target_data, norm_method = "neg", 
+                           fromElt = "exprs", toElt = "neg_norm")
+    assayDataElement(object = target_data, elt = "log_neg") <-
+      assayDataApply(target_data, 2, FUN = log, base = 2, elt = "neg_norm")
+  }
+
+ 
+
+
+
+
+
+
+  
+
+
+
+
+target_data <- normalize(target_data, 
+                         norm_method = "quant", 
+                         fromElt = "exprs",
+                         toElt = "q_norm",
+                         desiredQuantile = 0.75)  
+  
+  
+
+nuc_log_q_mat <- log2(.ensure_feat_samp(target_data, target_data@assayData$nuc_q_norm,  "nuc_q_norm"))
+assayDataElement(object = target_data, elt = "log_q")      <- log_q_mat
+assayDataElement(object = target_data, elt = "nuc_log_q")  <- nuc_log_q_mat
+
+
+  #if you want to use background subtraction, it's in the dataset
+  target_data <- normalize(target_data, norm_method = "subtractBackground",
+                          fromElt = "exprs", toElt = "background_subtraction")
+
+  assayDataElement(target_data, "background_subtraction") <-
+              assayDataElement(target_data, elt= "background_subtraction") + 1
+
+  lbs <- log2(.ensure_feat_samp(target_data, target_data@assayData$background_subtraction, "background_subtraction"))
+assayDataElement(object = target_data, elt = "log_background_subtraction") <- lbs
+
+
+  target_data <- normalize(target_data, norm_method = "quant",
+                           fromElt = "background_subtraction", desiredQuantile = 0.75, toElt = "q_backSub_norm")
+
+  lbq <- log2(.ensure_feat_samp(target_data, target_data@assayData$q_backSub_norm, "q_backSub_norm"))
+assayDataElement(object = target_data, elt = "log_backSub_q") <- lbq
+
+
+  saveRDS(object=target_data, file=suffix_file(file.path(object_dir, "target_data.RDS"), mod_tag))  # >>> MOD
+
+  negativeProbefData <- subset(fData(target_data), CodeClass == "Negative")
+  neg_probes <- unique(negativeProbefData$TargetName)
+
+  # Graph Q3 value vs negGeoMean of Negatives
+  ann_of_interest <- ann_of_interest
+  Stat_data <- 
+      data.frame(row.names = colnames(exprs(target_data)),
+                 Segment = colnames(exprs(target_data)),
+                 Annotation = pData(target_data)[, ann_of_interest],
+                 Q3 = unlist(apply(exprs(target_data), 2,
+                                   quantile, 0.75, na.rm = TRUE)),
+                 NegProbe = exprs(target_data)[neg_probes, ])
+  Stat_data_m <- melt(Stat_data, measure.vars = c("Q3", "NegProbe"),
+                      variable.name = "Statistic", value.name = "Value")
+
+  plt1 <- ggplot(Stat_data_m,
+                 aes(x = Value, fill = Statistic)) +
+      geom_histogram(bins = 40) + theme_bw() +
+      scale_x_continuous(trans = "log2") +
+      facet_wrap(~Annotation, nrow = 1) + 
+      scale_fill_brewer(palette = 3, type = "qual") +
+      labs(x = "Counts", y = "Segments, #", title = "Q3 vs NegProbe (counts)")
+
+  plt2 <- ggplot(Stat_data,
+                 aes(x = NegProbe, y = Q3, color = Annotation)) +
+    scale_fill_manual(values=c("dodgerblue1", "firebrick1","magenta2", "palegreen1"))+
+      geom_abline(intercept = 0, slope = 1, lty = "dashed", color = "darkgray") +
+      geom_point() + guides(color = "none") + theme_bw() +
+      scale_x_continuous(trans = "log2") + 
+      scale_y_continuous(trans = "log2") +
+      theme(aspect.ratio = 1) +
+      labs(x = "Negative Probe GeoMean, Counts", y = "Q3 Value, Counts", title = "Q3 vs NegProbe")
+
+  plt3 <- ggplot(Stat_data,
+                 aes(x = NegProbe, y = Q3 / NegProbe, color = Annotation)) +
+      geom_hline(yintercept = 1, lty = "dashed", color = "darkgray") +
+      geom_point() + theme_bw() +
+      scale_x_continuous(trans = "log2") + 
+      scale_y_continuous(trans = "log2") +
+      theme(aspect.ratio = 1) +
+      labs(x = "Negative Probe GeoMean, Counts", y = "Q3/NegProbe Value, Counts", title = "Q3/NegProbe")
+
+  btm_row <- plot_grid(plt2, plt3, nrow = 1, labels = c("B", ""),
+                       rel_widths = c(0.43,0.57))
+  p<-plot_grid(add_mod_prefix_title(plt1), add_mod_prefix_title(btm_row), ncol = 1, labels = c("A", ""))  # >>> MOD wrap with modality
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0("q3_counts.svg")), mod_tag), width=7, height=5)  # >>> MOD
+  print(p)
+
+  negativeProbefData <- subset(fData(target_data), CodeClass == "Negative")
+  neg_probes <- unique(negativeProbefData$TargetName)
+
+  # Graph Q3 value vs negGeoMean of Negatives for nuclei
+  ann_of_interest <- ann_of_interest
+  Stat_data <- 
+      data.frame(row.names = colnames(exprs(target_data)),
+                 Segment = colnames(exprs(target_data)),
+                 Annotation = pData(target_data)[, ann_of_interest],
+                 Q3 = unlist(apply(target_data@assayData$AOINucleiCount, 2,
+                                   quantile, 0.75, na.rm = TRUE)),
+                 NegProbe = target_data@assayData$Nuclei[neg_probes, ])
+  Stat_data_m <- melt(Stat_data, measure.vars = c("Q3", "NegProbe"),
+                      variable.name = "Statistic", value.name = "Value")
+
+  plt1 <- ggplot(Stat_data_m,
+                 aes(x = Value, fill = Statistic)) +
+      geom_histogram(bins = 40) + theme_bw() +
+      scale_x_continuous(trans = "log2") +
+      facet_wrap(~Annotation, nrow = 1) + 
+      scale_fill_brewer(palette = 3, type = "qual") +
+      labs(x = "Counts", y = "Segments, #", title = "Nuclei Q3 vs NegProbe (counts)")
+
+  plt2 <- ggplot(Stat_data,
+                 aes(x = NegProbe, y = Q3, color = Annotation)) +
+      geom_abline(intercept = 0, slope = 1, lty = "dashed", color = "darkgray") +
+      geom_point() + guides(color = "none") + theme_bw() +
+      scale_x_continuous(trans = "log2") + 
+      scale_y_continuous(trans = "log2") +
+      theme(aspect.ratio = 1) +
+      labs(x = "Negative Probe GeoMean, Counts", y = "Q3 Value, Counts", title = "Nuclei Q3 vs NegProbe")+
+      scale_color_manual(values=c("dodgerblue1", "firebrick1","magenta2", "palegreen1"))
+
+  plt3 <- ggplot(Stat_data,
+                 aes(x = NegProbe, y = Q3 / NegProbe, color = Annotation)) +
+      geom_hline(yintercept = 1, lty = "dashed", color = "darkgray") +
+      geom_point() + theme_bw() +
+      scale_x_continuous(trans = "log2") + 
+      scale_y_continuous(trans = "log2") +
+      theme(aspect.ratio = 1) +
+      labs(x = "Negative Probe GeoMean, Counts", y = "Q3/NegProbe Value, Counts", title = "Nuclei Q3/NegProbe")+
+      scale_color_manual(values=c("dodgerblue1", "firebrick1","magenta2", "palegreen1"))
+
+  btm_row <- plot_grid(plt2, plt3, nrow = 1, labels = c("B", ""),
+                       rel_widths = c(0.43,0.57))
+  p<-plot_grid(add_mod_prefix_title(plt1), add_mod_prefix_title(btm_row), ncol = 1, labels = c("A", ""))  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0("nuc_q3_counts.svg")), mod_tag), width=10, height=6)  # >>> MOD
+  print(p)
+
+  #nested function
+  plotPairs <- function(dat, color_by, color_scale=NULL){
+   n <- ncol(dat)
+   p <- dat %>% ggpairs(.,
+      mapping = aes_string(colour=color_by, alpha=0.5),
+      columns=1:n, progress=FALSE,
+      lower = list(continuous = wrap("smooth", alpha=0.3, size=0.3),
+                   combo=wrap("facethist", bins=30))
+    ) + theme_bw()
+
+   if(!is.null(color_scale)){
+    p <- p +
+     scale_color_manual(values=color_scale) +
+     scale_fill_manual(values=color_scale)
+   }
+   return(p)
+  }
+ 
+  # Combine annotations, Q3 intensity, and background into a data.frame
+  df <- pData(target_data) %>% dplyr::select(all_of(factors_of_interest))
+
+  q3_intensity <- data.frame(Q3=unlist(apply(exprs(target_data), 2,
+                                 quantile, 0.75, na.rm = TRUE)))
+
+  negative_probes <- filter(fData(target_data), Negative==TRUE)$TargetName
+
+  if(length(negative_probes)<1L){
+    stop("At least 1 negative probe is expected.")
+  } else if(length(negative_probes)<=1L){
+    neg_moment <- data.frame(exprs(target_data)[negative_probes,])
+    colnames(neg_moment) <- gsub("-", ".", negative_probes)
+  } else {
+    neg_moment <- data.frame(t(exprs(target_data)[negative_probes,]))
+  }
+
+  if(!all(row.names(df)==row.names(q3_intensity)) | !all(row.names(df)==row.names(neg_moment))){
+    stop("Check row names")
+  } else {
+    signal_intensity <- cbind(df, q3_intensity, neg_moment)
+    signal_intensity <- signal_intensity %>% as_tibble() %>% tibble::add_column("Sample_ID"=row.names(signal_intensity), .before=1) %>% as.data.frame()
+  }
+  negative_probes_dots <- gsub("-", ".", negative_probes)
+  signal_intensity_long <- 
+   tidyr::pivot_longer(signal_intensity, 
+                       cols=c(Q3, all_of(negative_probes_dots)), 
+                       names_to="Metric", values_to="value")
+
+  # Save pairs plot graphs to disc for later download
+  facs_to_graph <- factors_of_interest_non_numeric[1]
+
+  pairs_plots <- list()
+  for(fac in facs_to_graph) {
+   p <- plotPairs(dat=signal_intensity %>%
+                    dplyr::select(Q3, c(all_of(negative_probes_dots), 
+                                        all_of(fac))), 
+                  color_by=fac, color_scale = pal_main[[fac]])
+   p <- add_mod_prefix_title(p)  # >>> MOD
+   ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0("pairs_", fac, ".svg")), mod_tag), width=10, height=6)  # >>> MOD
+   pairs_plots[[fac]] <- p
+   print(p)
+  }
+
+  log_q<-target_data@assayData$log_q
+  colnames(log_q)<-target_data@phenoData@data$aoi
+  melt_nucq3<- melt(log_q)
+
+  p<-ggplot(melt_nucq3, aes(x=Var2, y=value, color=Var2 ))+
+    ggtitle("Plot of nuclei, q3, log normalized Data")+
+    geom_violin(alpha=0.5, bw=0.5)+
+    geom_boxplot(width=0.1)
+  p <- add_mod_prefix_title(p)  # >>> MOD
+  ggsaver(p, filename = suffix_file(file.path(qc_dir, paste0("violin_normalization.svg")), mod_tag), width=10, height=6)  # >>> MOD
+  print(p)
+
+}
+
+
+```
+
+
+
+
+
+
+Data Analysis
+
+
+```{r}
+# get_data_analysis<- functon(data, pheno_of_interest, elt_to_use, ) {
+#   
+# PCA_data<-t(assayDataElement(object = target_data, elt = "log_q"))
+# 
+# PCA_data<-for(i in pheno_of_interest){
+#   cols_to_add<-pData(target_data)$i
+# cbind( cols_to_add, PCA_data )
+# }
+
+
+#nested function
+get_PCA<-function(object,
+                  elt= elt_to_use,
+                  use_top_cv=FALSE,
+                  top_n=100,
+                  log2_transform=FALSE,
+                  PCA_args=formals(FactoMineR::PCA),
+                  the_prefix="PCA") {
+
+  # New column names added (with the form <the_prefix>_coords_1, ..., <the_prefix>_coords_<PCA$ncp>)
+  # must not already be present in the phenotype data.
+  new_coord_names <- paste0(the_prefix, "_coords_",
+                            as.character(seq.int(from=1, to=PCA_args$ncp, by=1)))
+  if(any(new_coord_names %in% colnames(pData(object)))){
+    stop("One or more coordinate names already exists. Please specify a different the_prefix value.")
+  }
+
+  # Analysis
+  if(log2_transform){
+    mat <- t(log2(assayDataElement(object, elt = elt)))
+  } else {
+    mat <- t(assayDataElement(object, elt = elt))
+  }
+  if(use_top_cv){
+    mat <- getTopCV(mat, top_n)
+  }
+  pca <- FactoMineR::PCA(mat,
+                         scale.unit = PCA_args$scale.unit,
+                         ncp = PCA_args$ncp,
+                         ind.sup = PCA_args$ind.sup,
+                         quanti.sup = PCA_args$quanti.sup,
+                         quali.sup = PCA_args$quali.sup,
+                         row.w = PCA_args$row.w,
+                         col.w = PCA_args$col.w,
+                         graph=FALSE
+                         )
+
+  # Adjust column names.
+  colnames(pca$ind$coord) <- gsub("Dim.",
+                                  paste0(the_prefix, "_coords_"),
+                                  colnames(pca$ind$coord))
+  # Add columns of pca$ind$coord to phenotype data.
+  pData(object) <-  cbind(
+      as(pData(object), "data.frame"),
+      as.data.frame(pca$ind$coord))
+
+  # Append variation explained to experiment data
+  pca_var_explained <- list(pca$eig[seq.int(from=1, to=PCA_args$ncp, by=1),"percentage of variance"])
+  names(pca_var_explained) <- the_prefix
+  experimentData(object)@other <- c(experimentData(object)@other, pca)
+
+  # return object
+  return(object)
+
+}
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  
+
+  
+  
+ PCA_data<-t(assayDataElement(object = target_data, elt = "log_q"))
+
+PCA_data<-for(i in pheno_of_interest){
+  cols_to_add<-pData(target_data)$i
+  cbind( cols_to_add, PCA_data )
+} 
+  
+  
+  
+  
+  
+  
+  target_PCA<-FactoMineR::PCA(X= PCA_data, 
+                ncp=10,                #number of principle components to keep in dataset
+                scale.unit = TRUE,   #scales based on z-score... important for PCA, leave true
+                ind.sup= NULL,
+                quanti.sup= quantitative_factors,    #vector of the indexes of pheno data that is quantitative
+                quali.sup = qualitative_factors ,     #vector of indexes of the pheno data that is qualitative
+                row.w= NULL,         # weights for rows
+                col.w= NULL,         # weights for columns
+                graph=FALSE,         #whether graph should be auto displayed
+                axes= c(1,2)         # which components to display
+                  )
+```
+
+
+
+Formatting output of DE
+```{r}
+formatLMMResults <- function(lmm_results, p_adjust_method="fdr") {
+ if(!inherits(lmm_results, "matrix")){
+  stop("lmm_results needs be a matrix, See ?GeomxTools::mixedModelDE.")
+ }
+ if(!all(c("anova", "lsmeans") %in% rownames(lmm_results))){
+  stop("Expected row names of lmm_results to have anova and lsmeans.")
+ }
+ df <- do.call(rbind, lmm_results["lsmeans", ])
+ contrasts <- rownames(df)
+
+ # Make sure there are not multiple " - " present in contrasts
+ for(i in unique(contrasts)){
+   if(length(strsplit(i, split=" - ")[[1]])>2){
+     stop(paste0("Contrast \'", i, "\' has more than two split points. Please rename contrasts first."))
+   }
+ }
+ # Contrast are of the for B - A. Convert to comparisons of the form
+ # A vs B.
+ df <- as.data.frame(df)
+ contrast_pairs <- strsplit(contrasts, split=" - ")
+ df$Comparison <- paste0(unlist(lapply(contrast_pairs, "[[", 2L)), " vs ", unlist(lapply(contrast_pairs, "[[", 1L)))
+ colnames(df)[which(names(df) == "Pr(>|t|)")] <- "P"
+ row.names(df) <- NULL
+
+ # Add feature names
+ df$Feature <- rep(colnames(lmm_results), each=nrow(lmm_results["lsmeans",][[1]]))
+
+ # P-adjustment based on subsets of data faceted by Comparison
+ df <- ddply(df, .(Comparison), function(x){
+   x$padj <- p.adjust(x$P, method = p_adjust_method)
+   return(x)
+ })
+ df <- df[, c("Feature", "Comparison", "Estimate","P", "padj")]
+ colnames(df)[colnames(df)=="padj"] <- toupper(p_adjust_method) # 'FDR' used in standard Report
+
+
+ return(df)
+}
+```
+
+
+run DE on non nanostring objects
+```{r}
+mixedDE <- function(object, pdat, elt = "exprs", modelFormula = NULL,
+                         groupVar = "group", nCores = 1, multiCore = TRUE,
+                         pAdjust = "BY", pairwise = TRUE) {
+  if (is.null(modelFormula)) {
+    modelFormula <- design(object)
+  }
+  mTerms <- all.vars(modelFormula)
+  if ("1" %in% mTerms) {
+    mTerms <- mTerms[which(!(mTerms %in% "1"))]
+  }
+  # check if groupVar is in model formula terms
+  if (!groupVar %in% mTerms){
+    stop ("Error: groupVar needs to be defined as fixed effect in the model.\n")
+  }
+  # check if terms in model are in sData
+  if (any(!mTerms %in% names(pdat))){
+    stop ("Error: Not all terms in the model formula are in pheno or protocol data.\n")
+  }
+  pDat <- pdat[,mTerms]
+  for (i in names(pDat))
+  {
+    if (inherits(i, "character")) {
+      pDat[, i] <- as.factor(pDat[, i])
+    }
+  }
+  if (nCores > 1) {
+    deFunc <- function(i, groupVar, pDat, modelFormula, exprs, pairwise = TRUE) {
+      dat <- data.frame(expr = exprs$exprs[i, ], pDat)
+      lmOut <- suppressWarnings(lmerTest::lmer(modelFormula, dat))
+      if(pairwise == FALSE) {
+        lsm <- lmerTest::ls_means(lmOut, which = groupVar, pairwise = FALSE)
+      } else {
+        lsm <- lmerTest::ls_means(lmOut, which = groupVar, pairwise = TRUE)
+      }
+      lmOut <- matrix(stats::anova(lmOut)[groupVar, "Pr(>F)"], ncol = 1, dimnames = list(groupVar, "Pr(>F)"))
+      lsmOut <- matrix(cbind(lsm[,"Estimate"], lsm[,"Pr(>|t|)"]), ncol = 2, dimnames = list(gsub(groupVar, "", rownames(lsm)), c("Estimate", "Pr(>|t|)")))
+      
+      return(list(anova = lmOut, lsmeans = lsmOut))
+    }
+    exprs <- new.env()
+    exprs$exprs <- object#assayDataElement(object, elt = elt)
+    if (multiCore & Sys.info()['sysname'] != "Windows") {
+      mixedOut <- parallel::mclapply(rownames(object), deFunc, groupVar, pDat, formula(paste("expr", as.character(modelFormula)[2], sep = " ~ ")), exprs, mc.cores = nCores)
+    }
+    else {
+      cl <- parallel::makeCluster(getOption("cl.cores", nCores))
+      mixedOut <- parallel::parLapply(cl, rownames(object), deFunc, groupVar, pDat, formula(paste("expr", as.character(modelFormula)[2], sep = " ~ ")), exprs, pairwise)
+      suppressWarnings(parallel::stopCluster(cl))
+    }
+    mixedOut <- rbind(array(lapply(mixedOut, function(x) x[["anova"]])),
+                      array(lapply(mixedOut, function(x) x[["lsmeans"]])))
+    colnames(mixedOut) <- rownames(object)
+    rownames(mixedOut) <- c("anova", "lsmeans")
+  }
+  else {
+    deFunc <- function(expr, groupVar, pDat, modelFormula, pairwise = TRUE) {
+      dat <- data.frame(expr = expr, pDat)
+      lmOut <- suppressMessages(lmerTest::lmer(modelFormula, dat))
+      if(pairwise == FALSE) {
+        lsm <- lmerTest::ls_means(lmOut, which = groupVar, pairwise = FALSE)
+      } else {
+        lsm <- lmerTest::ls_means(lmOut, which = groupVar, pairwise = TRUE)
+      }
+      lmOut <- matrix(stats::anova(lmOut)[groupVar, "Pr(>F)"], ncol = 1, dimnames = list(groupVar, "Pr(>F)"))
+      lsmOut <- matrix(cbind(lsm[,"Estimate"], lsm[,"Pr(>|t|)"]), ncol = 2, dimnames = list(gsub(groupVar, "", rownames(lsm)), c("Estimate", "Pr(>|t|)")))
+      
+      return(list(anova = lmOut, lsmeans = lsmOut))
+    }
+    mixedOut <- apply(object, 1, deFunc, groupVar, pDat, formula(paste("expr", as.character(modelFormula)[2], sep = " ~ ")), pairwise)
+  }
+  if (!is.null(pAdjust)) {
+    mixedOut["anova", ] <- p.adjust(mixedOut["anova", ], method = pAdjust)
+  }
+  return(mixedOut)
+}
+```
+
+
+
+
+
+
+Downsampling Data
+
+```{r}
+#get matrix that has average of each tissue for each unique area 
+
+
+
+
+downsample<- function( dat,
+                       elt_to_use,
+                       vars_of_interest
+                       
+    ) {
+  
+norm<-assayDataElement(dat, elt=elt_to_use)
+
+
+  list_of_lists <- list()
+for (i in 1:length(vars_of_interest)) {
+  name <- vars_of_interest[i]
+  list_of_lists <- append(list_of_lists,list(dat@phenoData@data[[name]]))
+  names(list_of_lists)[i] <- name
+}
+  
+  
+  
+largevec <- c()
+for (i in 1:length(list_of_lists[[1]])) {
+  col <- c()
+  for (j in 1:length(list_of_lists)) {
+    col <- c(col,list_of_lists[[j]][[i]])
+  }
+  largevec <- c(largevec,paste(col,collapse ="_"))
+}
+
+colnames(norm)<-largevec
+
+
+V_<-unique(colnames(norm))
+averages<-data.frame(norm[,1])
+averages <- averages[,-1]
+for(i in 1:length(V_)){
+  col<-data.frame(norm[,1])
+  col<- col[,-1]
+  for(j in 1:length(largevec)) {
+    thing1 <- V_[i]
+    thing2 <- largevec[j]
+    if (thing1==thing2) {
+      thing3 <- norm[,j]
+      col <- cbind(col,thing3)
+    }
+  }
+  averages[i] <- apply(col,1,mean)
+}
+colnames(averages) <- V_
+
+norm<- as.matrix(averages)
+
+}
+```
+
+
+
+
+GSEA
+
+```{r}
+geneSetAnalysis<- function(object,
+                                geneSet,
+                                elt = "exprs",
+                                minSize = 5,
+                                maxSize = 500,
+                                convertFrom = "SYMBOL",
+                                species = "Hs",
+                                db = "org.Hs.eg.db",
+                                zTransform = TRUE,
+                                GSVAmethod = "ssgsea",
+                                kcdfUsed = "Gaussian") {
+           ## 1. Check the input
+           # Check object
+           if(!class(object)[1] == "NanoStringGeoMxSet") {
+            stop("Please specify 'object' parameter as a GeoMxSetObject, currently not NanoString Object")
+           } else if(!featureType(object) == "Target") {
+            stop("Please use a target level GeoMxSetObject as the input 'object'")
+           }
+           # check geneSet directory for GMT files
+           if(!dir.exists(geneSet)) {
+            stop("geneSet directory provided does not exist, please provide a valid directory path")
+           } else if(length(dir(path = geneSet, pattern = '\\.gmt',
+                                ignore.case = TRUE)) == 0) {
+            stop("No GMT files were found in the location provided, please check the path and that gene set files are in .GMT format")
+           }
+           # Check elt
+           if(!inherits(elt, "character")) {
+            stop("Please specify 'elt' parameter as a assayDataElement in object")
+           } else if(!elt %in% assayDataElementNames(object)) {
+            stop("Please specify 'elt' parameter as a assayDataElement in object")
+           }
+           # The min/max sizes are provided as numeric
+           if(!inherits(minSize, "numeric") | !inherits(maxSize, "numeric")) {
+            stop("minSize & maxSize parameters must be numeric")
+           } else if(minSize < 0) {
+            stop("minSize may not be a negative number")
+           } else if(minSize >= maxSize) {
+            stop("minSize must be smaller than maxSize")
+           }
+           # The species is provided as Hs or Mm
+           if(!inherits(species, "character")) {
+            stop("species must be provided as a string")
+           } else if(!species %in% c("Hs", "Mm", "other")) {
+            stop("Please specify species as 'Hs', 'Mm', or 'other'")
+           } else if(species == "other" & !inherits(db, "character")) {
+            stop("Please ensure db is a character string the same title as an installed annotation database")
+           } else if(species == "other" & !db %in% installed.packages()) {
+            # Other & db are specified & db is an installed package
+            stop("Package defined by db was not found. Please install the annotation database (db) prior to running this function")
+           }
+           # The zTransform argument must be logical.
+           if(!inherits(zTransform, "logical")) {
+            stop("zTransform must be either: TRUE or FALSE")
+           }
+           # The GSVAmethod is a string and of a relevant type
+           if(!inherits(GSVAmethod, "character")) {
+            stop("GSVAmethod must be a string from the following list: 'ssgsea', 'gsva', 'zscore', 'plage'")
+           } else if(!GSVAmethod %in% c('ssgsea', 'gsva', 'zscore', 'plage')) {
+            stop("GSVAmethod must be one of the following: 'ssgsea', 'gsva', 'zscore', 'plage'")
+           }
+           # The kcdfUsed is a string and of a relevant type
+           if(!inherits(kcdfUsed, "character")) {
+            stop("GSVAmethod must be a string from the following list: 'Gaussian', 'Poisson', 'none'")
+           } else if(!kcdfUsed %in% c('Gaussian', 'Poisson', 'none')) {
+            stop("GSVAmethod must be one of the following: 'Gaussian', 'Poisson', 'none'")
+           }
+
+           ## 2. Read GMT files
+           gmts_loc <- dir(path = geneSet, pattern = '\\.gmt',
+                           ignore.case = TRUE, full.names = TRUE)
+           GMTs <- lapply(gmts_loc, function(gmt) {
+            GSEABase::getGmt(con = gmt)})
+           names(GMTs) <- dir(path = geneSet, pattern = '\\.gmt',
+                              ignore.case = TRUE)
+
+           ## load the annotation database (consider dropping import above later)
+           if(species == "Mm") {
+            db <- "org.Mm.eg.db"
+           }
+           require(db, character.only = TRUE)
+
+           # check that keys are from appropriate package
+           if(!convertFrom %in% AnnotationDbi::keytypes(eval(parse(text = db)))) {
+            stop("convertFrom must be provided as one of the key types supported by the specified annotation database (db). Please check AnnotationDbi::keytypes(<db>) for allowed entries")
+           }
+
+           ## 3. Convert GMT to list with appropriate symbols for matching with
+           #     the DSP IDs which default to gene names
+           GMT_sets <- convertGMTs(GMT = GMTs,
+                                   db = db,
+                                   convertFrom = convertFrom)
+
+           # check that some gene sets meet the criteria for scoring:
+           nGenes <- lapply(GMT_sets, function(x) {
+            lapply(x$mapped, function(y) {
+             sum(y %in% fData(object)$TargetName)
+            })
+           })
+
+           pass_sets <- lapply(nGenes, function(x) {any(x >= minSize & x <= maxSize)})
+           if(!any(unlist(pass_sets))) {
+            stop("No gene sets had enough coverage given the min & max genes required to move forward")
+           } else if(any(unlist(pass_sets) == FALSE)) {
+            offenders <- names(pass_sets)[unlist(pass_sets) == FALSE]
+            warning(paste0("Warning: Some files contained gene sets without enough coverage to move forward. Adjust minSize/maxSize or gene filtering criteria upstream of analysis. Gene set files/lists not scored: ",
+                           paste(offenders, collapse = ', ')))
+           }
+
+         
+           
+           ## 4. Score gene sets [need to apply over list of GMTs]
+           geneSetObj <- lapply(GMT_sets[unlist(pass_sets)],
+                                function(x) {
+                                    params<-ssgseaParam(exprData =assayDataElement(object,
+                                                                    elt = elt),
+                                                      geneSets =  x$mapped,
+                                                      minSize = minSize,
+                                                      maxSize = maxSize
+                                                      )
+                                 GSVA::gsva(params
+                                            )
+                                })
+
+           
+           
+           ## 5. build new featureData for gene sets
+           for(i in names(geneSetObj)) {
+            # Identify the # and name of genes used for each gene set, for use
+            # downstream analysis / review of performance of gene sets
+            used_genes <- unlist(lapply(
+             GMT_sets[[i]]$mapped[rownames(geneSetObj[[i]])], function(x) {
+              sum(x %in% fData(object)$TargetName, na.rm = TRUE)
+             }))
+            used_names <- unlist(lapply(
+             GMT_sets[[i]]$mapped[rownames(geneSetObj[[i]])], function(x) {
+              paste(x[x %in% fData(object)$TargetName], collapse = ';')
+             }))
+            # build and iterate the feature data
+            if(i == names(geneSetObj)[1]) {
+             feat_data <- data.frame(row.names = rownames(geneSetObj[[i]]),
+                                     GeneSetID = paste0('GS0', 1:nrow(geneSetObj[[i]])),
+                                     GeneSet = rownames(geneSetObj[[i]]),
+                                     GeneSetSource = i,
+                                     PresentTargets = used_genes,
+                                     TargetIds = used_names)
+             gs_ct <- nrow(geneSetObj[[i]]) + 1 # save count for us in adding IDs below
+            } else {
+             feat_data <- rbind(feat_data,
+                                data.frame(row.names = rownames(geneSetObj[[i]]),
+                                     GeneSetID = paste0('GS0', gs_ct:(gs_ct + nrow(geneSetObj[[i]]) - 1)),
+                                     GeneSet = rownames(geneSetObj[[i]]),
+                                     GeneSetSource = i,
+                                     PresentTargets = used_genes,
+                                     TargetIds = used_names))
+             gs_ct <- nrow(geneSetObj[[i]]) + gs_ct # save count for us in adding IDs below
+            }
+           }
+
+           ## 6. Build ExpressionSet
+           #     Build GeoMxSet Object; check = FALSE used to override inherited
+           #     checks from NanoStringRccSet
+           geneSetObj <-
+            NanoStringGeoMxSet(assayData = do.call(rbind, geneSetObj),
+                               phenoData = AnnotatedDataFrame(pData(object)),
+                               protocolData = protocolData(object),
+                               featureData = AnnotatedDataFrame(feat_data),
+                               featureType = "GeneSet",
+                               check = FALSE)
+
+           ## 7. Z-transform the data.
+           if(zTransform) {
+            assayDataElement(geneSetObj, elt = GSVAmethod) <-
+             exprs(geneSetObj)
+            exprs(geneSetObj) <- t(esApply(geneSetObj, 1, scale))
+           }
+
+           # return new GeoMxSet object
+           return(geneSetObj)
+          }
+```
+
+
+```{r}
+convertGMTs <- function(GMTs, db, convertFrom) {
+ if(convertFrom != "SYMBOL") {
+  # convert IDs to SYMBOL to start
+  GMT_sets <- list()
+  for(i in names(GMTs)) {
+   GMT_sets[[i]] <- convertSyms(geneList = geneIds(GMTs[[i]]),
+                                db = db,
+                                convertFrom = convertFrom)
+  }
+  GMT_sets <- removeEmptySets(GMT_sets)
+ } else {
+  # if no conversion necessary still reduce to mapped genes
+  GMT_sets <- list()
+  for(i in names(GMTs)) {
+   mapping <- lapply(geneIds(GMTs[[i]]), function(x) {
+    x[x %in% keys(eval(parse(text = db)), keytype = "SYMBOL")]})
+   GMT_sets[[i]] <- list(mapped = mapping)
+  }
+  GMT_sets <- removeEmptySets(GMT_sets)
+ }
+ return(GMT_sets)
+}
+
+# convertSyms takes a genelist and converts to mapped IDs & unmapped IDs
+convertSyms <- function(geneList, db, convertFrom) {
+ geneList_mapped <- lapply(geneList, function(gmt) {
+  if(any(gmt %in% keys(eval(parse(text = db)), convertFrom))) {
+   suppressMessages(mapIds(eval(parse(text = db)),
+                           gmt,
+                           column = "SYMBOL", keytype = convertFrom))
+  }
+ })
+ # keep all unmapped GMT IDs in seperate list
+ genesUnmapped <- lapply(geneList_mapped, function(gmt) {
+  names(gmt)[is.na(gmt)]
+ })
+ # add names of gene set back
+ names(genesUnmapped) <- names(geneList)
+ # remove unmapped genes
+ genesMapped <- lapply(geneList_mapped, function(gmt) {
+  gmt[!is.na(gmt)]
+ })
+ names(genesMapped) <- names(geneList)
+ return(list(mapped = genesMapped,
+             unmapped = genesUnmapped))
+}
+
+# Removes empty gene lists from the read GMT list
+removeEmptySets <- function(GMT_sets) {
+ set_size <- lapply(GMT_sets, function(x) {
+  lapply(x$mapped, function(y) {length(y)})})
+ for(i in names(GMT_sets)) {
+  if(any(set_size[[i]] == 0)) {
+   keep_sets <- names(set_size[[i]])[unlist(set_size[[i]]) > 0]
+   drop_sets <- names(set_size[[i]])[unlist(set_size[[i]]) == 0]
+   warning(paste0('Warning: Dropping gene sets from ',
+                  i,
+                  ' which were unable to be mapped prior to gene set analysis: ',
+                  paste(drop_sets, collapse = ', ')), immediate. = TRUE)
+   GMT_sets[[i]]$mapped <- GMT_sets[[i]]$mapped[keep_sets]
+  }
+ }
+ return(GMT_sets)
+}
+```
+
+
+
+```{r}
+getTopFeatures <- function(results,
+                        n_features = 10,
+                        est_thr = 0,
+                        fdr_thr = 0.05) {
+
+ # ################
+ # Check User Input
+ # ################
+
+ # Ensure the results input is a dataframe
+ if(!inherits(results, "data.frame")){
+  stop("Please check the input; input must be a data.frame.")
+ }
+
+ # Ensure that the required columns are present in the results dataframe
+ if(!("Feature" %in% colnames(results) & "Estimate" %in% colnames(results) & "FDR" %in% colnames(results) & "P" %in% colnames(results))){
+  stop('Please check the input dataframe; input dataframe does not contain the named columns expected.  \n')
+ }
+
+ # Ensure the n_features is a positive integer greater than 1
+ if(is.null(n_features)){
+     n_features = 10
+     warning("Your number of features was NULL; n_features will default to 10.")
+ }
+ if(!is.null(n_features)){
+  if (!inherits(n_features, "numeric")){
+   stop("Please check the number of features; n_features must be numeric.")
+  }
+  if (n_features %% 1 != 0){
+   stop("Please check the number of features; n_features must be an integer.")
+  }
+  if (n_features < 1){
+   stop("Please check the number of features; n_features must be >= 1.")
+  }
+ }
+
+ # Ensure that the estimate threshold is a number, 0 or greater
+ if(is.null(est_thr)){
+   est_thr = 0
+   warning("Your estimate threshold value was NULL; est_thr will default to 0.")
+ }
+ if(!is.null(est_thr)){
+  if (!inherits(est_thr, "numeric")){
+   stop("Please check the estimate threshold; est_thr must be numeric.")
+  }
+  if (est_thr < 0){
+   stop("Please check the estimate threshold; est_thr must be >= 0.")
+  }
+ }
+
+# Ensure that the FDR threshold is a number, 0 or greater
+ if(is.null(fdr_thr)){
+     fdr_thr = 0.05
+     warning("Your false discovery rate threshold value was NULL; fdr_thr will default to 0.05.")
+ }
+ if(!is.null(fdr_thr)){
+  if (!inherits(fdr_thr, "numeric")){
+   stop("Please check the false discovery rate threshold; fdr_thr must be numeric.")
+  }
+  if (fdr_thr < 0){
+   stop("Please check the false discovery rate threshold; fdr_thr must be >= 0.")
+  }
+ }
+
+ # ########
+ # Process
+ # ########
+
+ results$invert_P <- -log10(results$P) * sign(results$Estimate)
+
+ # Select top up-regulated features
+ results <- results[order(results$invert_P, decreasing = TRUE), ]
+ top_features <-
+  list(up = subset(results, FDR <= fdr_thr & Estimate > est_thr)[1:n_features, "Feature"])
+ top_features$up <- top_features$up[!is.na(top_features$up)]
+
+ # Select top down-regulated features
+ results <- results[order(results$invert_P, decreasing = FALSE), ]
+ top_features$down = subset(results, FDR <= fdr_thr & Estimate < -1*est_thr)[1:n_features, "Feature"]
+ top_features$down <- top_features$down[!is.na(top_features$down)]
+
+ # Select top up and down regulated features
+ top_features$all = c(top_features$up, rev(top_features$down))
+
+ # #######
+ # Return
+ # #######
+
+ return(top_features)
+}
+
+
+```
+
+
+
+
+
+```{r}
+#Trim names for GSEA analysis
+
+trimNames <- function(chr_names = NULL,
+                      max_chars = 40) {
+
+# ################
+# Check User Input
+# ################
+ if (max_chars %% 1 != 0){
+  stop("Please check the max_chars value; max_chars must be an integer.  \n")
+ }
+ if (max_chars <= 0){
+  stop("Please check the max_chars value; max_chars must be > 0.")
+ }
+ if(!(inherits(chr_names, "character") & length(chr_names) >= 1)) {
+  warning("names must be a character list")
+  } else {
+
+# ########
+# Process
+# ########
+     chr_names <-
+       lapply(chr_names, function(x) {
+       if(nchar(x) > max_chars) {
+           x <- paste0(substr(x, 1, max_chars - 3),"...")
+       }
+       return(x)
+       })
+     return(unlist(chr_names))
+   }
+}
+```
+
+
+
+
+
+
+
+```{r}
+# Helper function to prune dendrogram
+prune_dendrogram <- function(dend, max_depth) {
+  prune_rec <- function(node, current_depth) {
+    if (current_depth > max_depth) {
+      attr(node, "leaf") <- TRUE  # Mark as a leaf
+      attr(node, "members") <- NULL  # Remove member information
+      return(node)
+    }
+    if (!is.leaf(node)) {
+      node[[1]] <- prune_rec(node[[1]], current_depth + 1)
+      node[[2]] <- prune_rec(node[[2]], current_depth + 1)
+    }
+    return(node)
+  }
+  return(prune_rec(dend, 1))
+}
+```
+
+
+
+
+
+
+
+
+
+
+
