@@ -1,9 +1,13 @@
-# GeoMx spatial profiling of pancreatic ductal lesions (PR001761, Haab lab)
+# CA19-9-associated transcriptional programs in pancreatic ductal adenocarcinoma
 
-NanoString GeoMx DSP, Human Whole Transcriptome Atlas (RNA) + ProCode IPA (protein),
-172 AOIs, NovaSeq 6000 27x27.
+Analysis code for Goralski et al., "CA19-9-associated transcriptional programs in pancreatic ductal
+adenocarcinoma are linked to survival and drug sensitivity" (PR001761, Haab and Jang labs, Van Andel Institute).
 
-- `GeoMx_Analysis_Haab_PancDuct_Manuscript_042826.Rmd` - manuscript analysis
+NanoString GeoMx DSP, Human Whole Transcriptome Atlas (RNA) + IO Proteome Atlas (protein),
+172 AOIs from three PDAC resections, Element AVITI paired-end 27 x 27 bp.
+
+- `GeoMx_Analysis_Haab_PancDuct_Manuscript_042826.Rmd` - manuscript analysis (GeoMx QC, clustering,
+  differential expression, Visium, TCGA-PAAD survival, DepMap drug response, power analysis)
 - `Helper_functions_Pipeline_PancDuctHAAB_20251001.Rmd` - helper functions
 - `metacells_calc.R` - metacell calculation
 
