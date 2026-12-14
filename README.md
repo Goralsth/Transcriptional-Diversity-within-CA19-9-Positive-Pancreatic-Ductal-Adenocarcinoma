@@ -1,5 +1,7 @@
 # CA19-9-associated transcriptional programs in pancreatic ductal adenocarcinoma
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25199276.svg)](https://doi.org/10.5281/zenodo.25199276)
+
 Analysis code for Goralski et al., "CA19-9-associated transcriptional programs in pancreatic ductal
 adenocarcinoma are linked to survival and drug sensitivity" (PR001761, Haab and Jang labs, Van Andel Institute).
 
@@ -12,4 +14,5 @@ NanoString GeoMx DSP, Human Whole Transcriptome Atlas (RNA) + IO Proteome Atlas 
 - `metacells_calc.R` - metacell calculation
 
 Raw data: GEO accession GSE______ (pending).
+Code archive (v1.0.0): Zenodo, https://doi.org/10.5281/zenodo.25199276
 Input paths in the Rmds are absolute VAI HPC paths; edit them to your local copies.
